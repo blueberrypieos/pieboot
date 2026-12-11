@@ -171,6 +171,8 @@
 #define DCS_GET_DISPLAY_ID              0x04
 #define DCS_EXIT_SLEEP_MODE             0x11
 #define DCS_SET_DISPLAY_ON              0x29
+#define DCS_SET_DISPLAY_OFF             0x28
+#define DCS_ENTER_SLEEP_MODE            0x10
 #define ID_BYTES                        3u
 
 #define DPHY_REG(n)                     (4u * (n))
@@ -195,9 +197,7 @@
 #define DPHY_ANALOG_FIRST               0x02
 #define DPHY_CLOCK_LANE                 0x40
 #define DPHY_DATA_LANE(n)               (0x60 + 0x20 * (n))
-#define DPHY_PLL_PREDIV                 4u
-#define DPHY_PLL_FBDIV                  111u
-#define DPHY_LANE_KBPS                  (24000u * DPHY_PLL_FBDIV / DPHY_PLL_PREDIV / 2)
+#define DPHY_DEFAULT_KBPS               333000u
 #define DPHY_ANALOG_RESET_US            100
 
 #define VOP2_REG_CFG_DONE               0x0000
@@ -273,10 +273,10 @@
 
 #define TIMEOUT_US                      10000
 #define POWER_ON_US                     20000
-#define RESET_US                        20000
-#define RESET_DONE_US                   120000
 #define SLEEP_OUT_US                    120000
 #define DISPLAY_ON_US                   20000
+#define DISPLAY_OFF_US                  20000
+#define SLEEP_IN_US                     120000
 #define MAX_PANELS                      4
 #define LOG_MAX                         128
 
@@ -358,19 +358,46 @@ static const uint8_t dphy_analog[32] = {
 	0x01, 0xc0, 0xc0, 0x78, 0x43, 0x23, 0x21, 0x00,
 };
 
-static const uint8_t dphy_clock_lane[32] = {
-	0x4a, 0x05, 0x00, 0x40, 0xb0, 0xc3, 0x7e, 0x19,
-	0x04, 0x45, 0x0a, 0x0f, 0x8b, 0xff, 0x81, 0x10,
-	0x04, 0x02, 0x05, 0x80, 0x00, 0x00, 0x01, 0x60,
-	0x1b, 0x18, 0x7f, 0x4b, 0x00, 0x03, 0x00, 0x00,
+static const struct dphy_rate {
+	uint32_t kbps;
+	uint8_t prediv;
+	uint16_t fbdiv;
+	uint8_t clock_lane[32], data_lane[32];
+} dphy_rates[] = {
+	{ 333000, 4, 111, {
+		0x4a, 0x05, 0x00, 0x40, 0xb0, 0xc3, 0x7e, 0x19,
+		0x04, 0x45, 0x0a, 0x0f, 0x8b, 0xff, 0x81, 0x10,
+		0x04, 0x02, 0x05, 0x80, 0x00, 0x00, 0x01, 0x60,
+		0x1b, 0x18, 0x7f, 0x4b, 0x00, 0x03, 0x00, 0x00,
+	}, {
+		0x4a, 0x05, 0x00, 0x40, 0xb0, 0xc3, 0x7e, 0x07,
+		0x04, 0x45, 0x0f, 0x0f, 0x8b, 0xff, 0x86, 0x10,
+		0x04, 0x02, 0x05, 0x80, 0x00, 0x00, 0x01, 0x60,
+		0x1b, 0x18, 0x7f, 0x4b, 0x00, 0x03, 0x00, 0x00,
+	} },
+	{ 426000, 2, 71, {
+		0x4a, 0x05, 0x00, 0x40, 0xb0, 0xc3, 0x7c, 0x1b,
+		0x08, 0x47, 0x0b, 0x0f, 0x8b, 0xff, 0x81, 0x10,
+		0x05, 0x03, 0x06, 0x80, 0x00, 0x00, 0x01, 0x60,
+		0x1b, 0x18, 0x7f, 0x4b, 0x00, 0x03, 0x00, 0x00,
+	}, {
+		0x4a, 0x05, 0x00, 0x40, 0xb0, 0xc3, 0x7c, 0x07,
+		0x08, 0x47, 0x0b, 0x0f, 0x8b, 0xff, 0x81, 0x10,
+		0x05, 0x03, 0x06, 0x80, 0x00, 0x00, 0x01, 0x60,
+		0x1b, 0x18, 0x7f, 0x4b, 0x00, 0x03, 0x00, 0x00,
+	} },
 };
 
-static const uint8_t dphy_data_lane[32] = {
-	0x4a, 0x05, 0x00, 0x40, 0xb0, 0xc3, 0x7e, 0x07,
-	0x04, 0x45, 0x0f, 0x0f, 0x8b, 0xff, 0x86, 0x10,
-	0x04, 0x02, 0x05, 0x80, 0x00, 0x00, 0x01, 0x60,
-	0x1b, 0x18, 0x7f, 0x4b, 0x00, 0x03, 0x00, 0x00,
-};
+static const struct dphy_rate *
+dphy_rate(uint32_t kbps)
+{
+	for (unsigned i = 0; i < sizeof(dphy_rates) / sizeof(dphy_rates[0]); i++) {
+		if (dphy_rates[i].kbps == (kbps ? kbps : DPHY_DEFAULT_KBPS)) {
+			return &dphy_rates[i];
+		}
+	}
+	return NULL;
+}
 
 static uint32_t
 rd(uint64_t addr)
@@ -724,8 +751,8 @@ gpio_spec(const struct fdt *fdt, const struct fdt_node *n, const char *name, str
 static const char *
 panel_wiring(const struct fdt *fdt, struct panel_hw *h)
 {
-	if (!gpio_spec(fdt, h->panel, "reset-gpios", &h->reset) || !h->reset.present) {
-		return "the panel has no reset GPIO pieboot can drive";
+	if (!gpio_spec(fdt, h->panel, "reset-gpios", &h->reset)) {
+		return "the panel's reset GPIO is not one pieboot can drive";
 	}
 	struct fdt_node *reg = phandle_prop(fdt, h->panel, "vdd-supply", 0);
 	if (reg && (!fdt_is_compatible(reg, "regulator-fixed") ||
@@ -995,7 +1022,8 @@ static bool
 link_up(const struct panel_hw *h, const struct dsi_panel *p)
 {
 	uint64_t dsi = h->dsi;
-	uint32_t esc_div = (DPHY_LANE_KBPS / 8 + DSI_ESC_MAX_KHZ - 1) / DSI_ESC_MAX_KHZ;
+	const struct dphy_rate *rate = dphy_rate(p->lane_kbps);
+	uint32_t esc_div = (rate->kbps / 8 + DSI_ESC_MAX_KHZ - 1) / DSI_ESC_MAX_KHZ;
 
 	wr_masked(h->cru + CRU_SOFTRST(17), SOFTRST17_DSITX0, SOFTRST17_DSITX0);
 	wr_masked(h->cru + CRU_SOFTRST(27), SOFTRST27_DSIPHY0, SOFTRST27_DSIPHY0);
@@ -1027,8 +1055,8 @@ link_up(const struct panel_hw *h, const struct dsi_panel *p)
 	wr(dsi + DSI_PHY_IF_CFG, DSI_STOP_WAIT << 8 | (p->lanes - 1));
 	wr(dsi + DSI_PHY_RSTZ, PHY_ENABLECLK);
 
-	dphy_wr(h, DPHY_PREDIV, PREDIV_RESERVED | ((DPHY_PLL_FBDIV >> 8) ? PREDIV_FBDIV8 : 0) | DPHY_PLL_PREDIV);
-	dphy_wr(h, DPHY_FBDIV, DPHY_PLL_FBDIV & 0xff);
+	dphy_wr(h, DPHY_PREDIV, PREDIV_RESERVED | ((rate->fbdiv >> 8) ? PREDIV_FBDIV8 : 0) | rate->prediv);
+	dphy_wr(h, DPHY_FBDIV, rate->fbdiv & 0xff);
 	dphy_wr(h, DPHY_POSTDIV, POSTDIV_ON);
 	for (unsigned reg = DPHY_ANALOG_FIRST; reg < sizeof(dphy_analog); reg++) {
 		if (reg != DPHY_PREDIV && reg != DPHY_FBDIV && reg != DPHY_POSTDIV) {
@@ -1041,10 +1069,10 @@ link_up(const struct panel_hw *h, const struct dsi_panel *p)
 	udelay(DPHY_ANALOG_RESET_US);
 	dphy_wr(h, DPHY_DIGITAL, DIGITAL_RESERVED);
 	dphy_wr(h, DPHY_DIGITAL, DIGITAL_RESERVED | DIGITAL_RSTN);
-	for (unsigned i = 0; i < sizeof(dphy_clock_lane); i++) {
-		dphy_wr(h, DPHY_CLOCK_LANE + i, dphy_clock_lane[i]);
+	for (unsigned i = 0; i < sizeof(rate->clock_lane); i++) {
+		dphy_wr(h, DPHY_CLOCK_LANE + i, rate->clock_lane[i]);
 		for (unsigned n = 0; n < p->lanes; n++) {
-			dphy_wr(h, DPHY_DATA_LANE(n) + i, dphy_data_lane[i]);
+			dphy_wr(h, DPHY_DATA_LANE(n) + i, rate->data_lane[i]);
 		}
 	}
 	step_dphy(h);
@@ -1103,7 +1131,7 @@ dcs(const struct panel_hw *h, uint8_t cmd)
 	return packet(h, DT_DCS_SHORT_0, &cmd, 1);
 }
 
-static unsigned
+static int
 dcs_read(const struct panel_hw *h, uint8_t cmd, uint8_t *buf, unsigned max)
 {
 	uint64_t dsi = h->dsi;
@@ -1113,7 +1141,7 @@ dcs_read(const struct panel_hw *h, uint8_t cmd, uint8_t *buf, unsigned max)
 	uint8_t size[2] = { (uint8_t)max, 0 };
 	if (!packet(h, DT_MAX_RETURN_SIZE, size, 2) || !packet(h, DT_DCS_READ_0, &cmd, 1) ||
 	    !wait_bits(dsi + DSI_CMD_PKT_STATUS, PKT_GEN_RD_BUSY, 0)) {
-		return 0;
+		return -1;
 	}
 	unsigned n = 0;
 	while (n < max && !(rd(dsi + DSI_CMD_PKT_STATUS) & PKT_GEN_PLD_R_EMPTY)) {
@@ -1122,7 +1150,14 @@ dcs_read(const struct panel_hw *h, uint8_t cmd, uint8_t *buf, unsigned max)
 			buf[n++] = (uint8_t)(word >> (8 * b));
 		}
 	}
-	return n;
+	return (int)n;
+}
+
+static bool
+host_idle(const struct panel_hw *h)
+{
+	uint32_t idle = PKT_GEN_CMD_EMPTY | PKT_GEN_PLD_W_EMPTY | PKT_GEN_PLD_R_EMPTY;
+	return (rd(h->dsi + DSI_CMD_PKT_STATUS) & (idle | PKT_GEN_RD_BUSY)) == idle;
 }
 
 static bool
@@ -1134,6 +1169,9 @@ send_init(const struct panel_hw *h, const struct dsi_panel *p, unsigned *sent)
 	while (dsi_packet_next(p, &off, &pkt)) {
 		if (!packet(h, pkt.type, pkt.data, pkt.len)) {
 			return false;
+		}
+		if (p->delays && p->delays[*sent]) {
+			udelay(1000ull * p->delays[*sent]);
 		}
 		(*sent)++;
 	}
@@ -1349,6 +1387,24 @@ panel_dark(const struct panel_hw *h, bool vop, bool dsi)
 }
 
 static void
+panel_sleep(const struct panel_hw *h)
+{
+	if (!backlight_off(h)) {
+		printf("pieboot: panel: cannot force the backlight off\n");
+	}
+	vp1_standby(h);
+	wr(h->dsi + DSI_PWR_UP, 0);
+	wr(h->dsi + DSI_MODE_CFG, MODE_COMMAND);
+	wr(h->dsi + DSI_LPCLK_CTRL, 0);
+	wr(h->dsi + DSI_PWR_UP, 1);
+	udelay(DISPLAY_OFF_US);
+	bool off = dcs(h, DCS_SET_DISPLAY_OFF);
+	bool sleep = dcs(h, DCS_ENTER_SLEEP_MODE);
+	udelay(SLEEP_IN_US);
+	step("display off %s, sleep in %s", off ? "sent" : "not sent", sleep ? "sent" : "not sent");
+}
+
+static void
 step_status(const struct panel_hw *h, const char *when)
 {
 	if (!trace) {
@@ -1439,6 +1495,7 @@ static unsigned
 panel_entries(const struct fdt_node *panel, struct panel_entry *e, unsigned max)
 {
 	unsigned n = 0;
+	const char *no_id = NULL;
 	for (struct fdt_node *c = panel->child; c; c = c->sibling) {
 		if (strncmp(c->name, "pie,panel-", 10) || !enabled(c)) {
 			continue;
@@ -1446,6 +1503,8 @@ panel_entries(const struct fdt_node *panel, struct panel_entry *e, unsigned max)
 		struct dsi_props p = {
 			prop(c, "pie,id"), prop(c, "pie,modes"), prop(c, "pie,mode-flags"), prop(c, "pie,dsi-lanes"),
 			prop(c, "pie,dsi-format"), prop(c, "pie,dsi-flags"), prop(c, "pie,bus-flags"), prop(c, "pie,init"),
+			prop(c, "pie,dsi-lane-kbps"), prop(c, "pie,init-delays"), prop(c, "pie,init-complete"),
+			prop(c, "pie,reset-ms"), prop(c, "pie,init-ms"), prop(c, "pie,enable-ms"),
 		};
 		const char *why;
 		struct dsi_panel data;
@@ -1453,8 +1512,13 @@ panel_entries(const struct fdt_node *panel, struct panel_entry *e, unsigned max)
 			printf("pieboot: panel: %s: %s; left out\n", c->name, why);
 			continue;
 		}
+		const struct dphy_rate *rate = dphy_rate(data.lane_kbps);
+		if (!rate) {
+			printf("pieboot: panel: %s: no D-PHY settings for %u kbps a lane; left out\n", c->name, data.lane_kbps);
+			continue;
+		}
 		struct dsi_timing timing;
-		if (!dsi_timing(&data.mode, data.lanes, DPHY_LANE_KBPS, &timing)) {
+		if (!dsi_timing(&data.mode, data.lanes, rate->kbps, &timing)) {
 			printf("pieboot: panel: %s: the link cannot drive the mode; left out\n", c->name);
 			continue;
 		}
@@ -1463,9 +1527,16 @@ panel_entries(const struct fdt_node *panel, struct panel_entry *e, unsigned max)
 			printf("pieboot: panel: %s: no VPLL setting gives the pixel clock; left out\n", c->name);
 			continue;
 		}
+		if (!data.id_len && no_id) {
+			printf("pieboot: panel: %s and %s both have no pie,id; all panel data left out\n", no_id, c->name);
+			return 0;
+		}
 		if (n == max) {
 			printf("pieboot: panel: %s: limit of %u usable panel nodes; left out\n", c->name, max);
 			continue;
+		}
+		if (!data.id_len) {
+			no_id = c->name;
 		}
 		e[n++] = (struct panel_entry){ c->name, data };
 	}
@@ -1511,7 +1582,7 @@ struct panel_run {
 	const struct panel_entry *entry;
 	uint8_t id[ID_BYTES];
 	unsigned id_len, sent;
-	bool touched, powered, power_was_on, running, clocked;
+	bool id_failed, init_started, touched, powered, power_was_on, running, clocked;
 	uint64_t fb, fb_size;
 	struct panel_clocks clocks;
 };
@@ -1534,7 +1605,7 @@ panel_start(const struct panel_hw *h, const struct panel_entry *entries, unsigne
 	if ((h->bl_enable.present && !bank_ready(h, h->bl_enable.bank)) || !bank_ready(h, h->bl_pin.bank)) {
 		return "the backlight's GPIO bank is gated or in reset";
 	}
-	if (!bank_ready(h, h->reset.bank) || (h->power.present && !bank_ready(h, h->power.bank))) {
+	if ((h->reset.present && !bank_ready(h, h->reset.bank)) || (h->power.present && !bank_ready(h, h->power.bank))) {
 		return "the panel's GPIO bank is gated or in reset";
 	}
 	r->touched = true;
@@ -1551,45 +1622,75 @@ panel_start(const struct panel_hw *h, const struct panel_entry *entries, unsigne
 	r->powered = true;
 	udelay(POWER_ON_US);
 	const struct dsi_panel *first = &entries[0].panel;
-	step("DSI host and D-PHY at %u kbps a lane", DPHY_LANE_KBPS);
+	uint32_t reset_ms = 0, init_ms = 0;
+	for (unsigned i = 0; i < count; i++) {
+		reset_ms = MAX(reset_ms, entries[i].panel.reset_ms);
+		init_ms = MAX(init_ms, entries[i].panel.init_ms);
+	}
+	step("DSI host and D-PHY at %u kbps a lane", dphy_rate(first->lane_kbps)->kbps);
 	if (!link_up(h, first)) {
 		return "the DSI link does not come up";
 	}
-	udelay(RESET_US);
+	udelay(1000ull * reset_ms);
 	step("PHY status 0x%03x; panel out of reset", rd(h->dsi + DSI_PHY_STATUS));
 	pin_out(h, &h->reset, false);
-	udelay(RESET_DONE_US);
+	udelay(1000ull * init_ms);
 	step("reading the panel's ID");
-	r->id_len = dcs_read(h, DCS_GET_DISPLAY_ID, r->id, ID_BYTES);
+	int got = dcs_read(h, DCS_GET_DISPLAY_ID, r->id, ID_BYTES);
+	r->id_failed = got < 0;
+	r->id_len = got < 0 ? 0 : (unsigned)got;
 	for (unsigned i = 0; i < count && !r->entry; i++) {
-		if (dsi_panel_matches(&entries[i].panel, r->id, r->id_len)) {
+		if (entries[i].panel.id_len && dsi_panel_matches(&entries[i].panel, r->id, r->id_len)) {
+			r->entry = &entries[i];
+		}
+	}
+	for (unsigned i = 0; i < count && !r->entry; i++) {
+		if (!entries[i].panel.id_len) {
 			r->entry = &entries[i];
 		}
 	}
 	if (!r->entry) {
-		printf("pieboot: panel: ID %02x %02x %02x, %u bytes; errors 0x%06x 0x%05x\n", r->id[0], r->id[1], r->id[2],
-		    r->id_len, rd(h->dsi + DSI_INT_ST0), rd(h->dsi + DSI_INT_ST1));
+		uint32_t st0 = rd(h->dsi + DSI_INT_ST0), st1 = rd(h->dsi + DSI_INT_ST1);
+		if (r->id_len) {
+			printf("pieboot: panel: ID %02x %02x %02x; errors 0x%06x 0x%05x\n", r->id[0], r->id[1], r->id[2], st0, st1);
+		} else {
+			printf("pieboot: panel: the ID read %s; errors 0x%06x 0x%05x\n", r->id_failed ? "failed" : "is empty", st0,
+			    st1);
+		}
 		return r->id_len ? "the panel's ID matches no pie,panel-* node" : "the panel does not answer DCS 0x04";
 	}
 	const struct dsi_panel *p = &r->entry->panel;
 	const struct dsi_mode *m = &p->mode;
 	step("ID %02x %02x %02x: %s; sending its init list", r->id[0], r->id[1], r->id[2], r->entry->name);
-	if (p->lanes != first->lanes || p->no_eot != first->no_eot || p->lp_commands != first->lp_commands) {
+	if (r->id_failed) {
+		step("the ID read failed, status 0x%x; resetting the DSI host", rd(h->dsi + DSI_CMD_PKT_STATUS));
+		link_down(h);
+		if (!link_up(h, p)) {
+			return "the DSI link does not come up again after the failed ID read";
+		}
+		if (!host_idle(h)) {
+			return "the DSI host stays busy after the failed ID read";
+		}
+	} else if (p->lanes != first->lanes || p->no_eot != first->no_eot || p->lp_commands != first->lp_commands ||
+	    dphy_rate(p->lane_kbps) != dphy_rate(first->lane_kbps)) {
 		link_down(h);
 		if (!link_up(h, p)) {
 			return "the DSI link does not come up for the panel's lanes";
 		}
 	}
-	if (!send_init(h, p, &r->sent) || !dcs(h, DCS_EXIT_SLEEP_MODE)) {
+	r->init_started = true;
+	if (!send_init(h, p, &r->sent) || (!p->complete && !dcs(h, DCS_EXIT_SLEEP_MODE))) {
 		return "the DSI host does not send the init list";
 	}
-	udelay(SLEEP_OUT_US);
-	if (!dcs(h, DCS_SET_DISPLAY_ON)) {
-		return "the DSI host does not send display on";
+	if (!p->complete) {
+		udelay(SLEEP_OUT_US);
+		if (!dcs(h, DCS_SET_DISPLAY_ON)) {
+			return "the DSI host does not send display on";
+		}
+		udelay(DISPLAY_ON_US);
 	}
-	udelay(DISPLAY_ON_US);
 	struct dsi_timing t;
-	if (!dsi_timing(m, p->lanes, DPHY_LANE_KBPS, &t)) {
+	if (!dsi_timing(m, p->lanes, dphy_rate(p->lane_kbps)->kbps, &t)) {
 		return "the link is too slow for the panel's mode";
 	}
 	struct rk_pll pll;
@@ -1633,6 +1734,9 @@ panel_start(const struct panel_hw *h, const struct panel_entry *entries, unsigne
 	}
 	if (!dsibars && !vp1_wait_running(h->vop, m)) {
 		return "video port 1 does not advance";
+	}
+	if (p->enable_ms) {
+		udelay(1000ull * p->enable_ms);
 	}
 	step("backlight on");
 	if (!backlight_on(h)) {
@@ -1746,6 +1850,9 @@ rk_panel(struct fdt *fdt, const char *opts, bool verbose, struct place_range ram
 	recording = NULL;
 	if (why) {
 		printf("pieboot: panel: %s; the panel left off\n", why);
+		if (r.touched && !h.reset.present && r.init_started) {
+			panel_sleep(&h);
+		}
 		if (r.touched) {
 			panel_dark(&h, true, true);
 		}
@@ -1761,8 +1868,18 @@ rk_panel(struct fdt *fdt, const char *opts, bool verbose, struct place_range ram
 	}
 	const struct dsi_mode *m = &r.entry->panel.mode;
 	printf("pieboot: panel: %ux%u at %u kHz, %s; %u lanes at %u kbps; video port 1 %s\n", m->hdisplay,
-	    m->vdisplay, m->clock_khz, r.entry->name, r.entry->panel.lanes, DPHY_LANE_KBPS,
+	    m->vdisplay, m->clock_khz, r.entry->name, r.entry->panel.lanes, dphy_rate(r.entry->panel.lane_kbps)->kbps,
 	    r.running ? "running" : "not running");
+	if (!r.entry->panel.id_len && r.id_failed) {
+		printf("pieboot: panel: %s has no pie,id; the panel's ID read failed\n", r.entry->name);
+	} else if (!r.entry->panel.id_len && !r.id_len) {
+		printf("pieboot: panel: %s has no pie,id; the panel's ID read is empty\n", r.entry->name);
+		fdt_add_prop(h.panel, "pie,id-read", r.id, 0);
+	} else if (!r.entry->panel.id_len) {
+		printf("pieboot: panel: %s has no pie,id; the panel's ID reads %02x %02x %02x\n", r.entry->name, r.id[0],
+		    r.id[1], r.id[2]);
+		fdt_add_prop(h.panel, "pie,id-read", r.id, r.id_len);
+	}
 	if (dsibars) {
 		printf("pieboot: panel: the DSI host's colour bars, as pieboot.panel asks; no framebuffer\n");
 		return false;

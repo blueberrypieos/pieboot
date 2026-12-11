@@ -159,6 +159,16 @@ init_ok(const uint8_t *p, size_t len)
 	return true;
 }
 
+static size_t
+packets(const uint8_t *p, size_t len)
+{
+	size_t n = 0;
+	for (size_t off = 0; off < len; off += 2 + (size_t)p[off + 1]) {
+		n++;
+	}
+	return n;
+}
+
 bool
 dsi_panel_parse(const struct dsi_props *props, struct dsi_panel *out, const char **why)
 {
@@ -166,7 +176,7 @@ dsi_panel_parse(const struct dsi_props *props, struct dsi_panel *out, const char
 	const struct dsi_prop *format = &props->dsi_format, *init = &props->init;
 	uint32_t mode_bits, dsi_bits, bus_bits;
 
-	if (!id->val || !id->len || id->len > sizeof(out->id)) {
+	if (id->val && (!id->len || id->len > sizeof(out->id))) {
 		*why = "pie,id is not 1 to 3 bytes";
 		return false;
 	}
@@ -205,6 +215,36 @@ dsi_panel_parse(const struct dsi_props *props, struct dsi_panel *out, const char
 		*why = "pie,init is not a list of DCS and generic writes";
 		return false;
 	}
+	const struct dsi_prop *kbps = &props->dsi_lane_kbps, *delays = &props->init_delays;
+	if (kbps->val && (kbps->len != 4 || !cell(kbps->val))) {
+		*why = "pie,dsi-lane-kbps is not one cell above 0";
+		return false;
+	}
+	if (delays->val && delays->len != packets(init->val, init->len)) {
+		*why = "pie,init-delays is not one byte a packet";
+		return false;
+	}
+	if (props->init_complete.val && props->init_complete.len) {
+		*why = "pie,init-complete has a value";
+		return false;
+	}
+	const struct {
+		const struct dsi_prop *prop;
+		uint32_t *out, fallback;
+		const char *why;
+	} waits[] = {
+		{ &props->reset_ms, &out->reset_ms, DSI_RESET_MS, "pie,reset-ms is not one cell of at most 1000" },
+		{ &props->init_ms, &out->init_ms, DSI_INIT_MS, "pie,init-ms is not one cell of at most 1000" },
+		{ &props->enable_ms, &out->enable_ms, DSI_ENABLE_MS, "pie,enable-ms is not one cell of at most 1000" },
+	};
+	for (unsigned i = 0; i < sizeof(waits) / sizeof(waits[0]); i++) {
+		const struct dsi_prop *w = waits[i].prop;
+		if (w->val && (w->len != 4 || cell(w->val) > DSI_WAIT_MAX_MS)) {
+			*why = waits[i].why;
+			return false;
+		}
+		*waits[i].out = w->val ? cell(w->val) : waits[i].fallback;
+	}
 
 	bool found = false;
 	uint64_t best = 0;
@@ -223,10 +263,10 @@ dsi_panel_parse(const struct dsi_props *props, struct dsi_panel *out, const char
 	}
 	out->mode.hsync_low = (mode_bits & BIT(MODE_HSYNC_LOW)) != 0;
 	out->mode.vsync_low = (mode_bits & BIT(MODE_VSYNC_LOW)) != 0;
-	for (unsigned i = 0; i < id->len; i++) {
+	out->id_len = id->val ? id->len : 0;
+	for (unsigned i = 0; i < out->id_len; i++) {
 		out->id[i] = id->val[i];
 	}
-	out->id_len = id->len;
 	out->lanes = cell(lanes->val);
 	out->burst = (dsi_bits & BIT(DSI_BURST)) != 0;
 	out->sync_pulses = (dsi_bits & BIT(DSI_SYNC_PULSE)) != 0;
@@ -234,6 +274,9 @@ dsi_panel_parse(const struct dsi_props *props, struct dsi_panel *out, const char
 	out->lp_commands = (dsi_bits & BIT(DSI_LP_COMMANDS)) != 0;
 	out->init = init->val;
 	out->init_len = init->len;
+	out->lane_kbps = kbps->val ? cell(kbps->val) : 0;
+	out->delays = delays->val;
+	out->complete = props->init_complete.val != NULL;
 	return true;
 }
 

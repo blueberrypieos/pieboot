@@ -19,6 +19,10 @@ enum fallback {
 	FALLBACK_WDT_MANY,      /* no tryboot flag; no single watchdog the kernel certainly takes over: nothing armed */
 	FALLBACK_WDT_OFF,       /* no tryboot flag; the watchdog did not turn on: nothing armed */
 	FALLBACK_WDT_UNCHECKED, /* no tryboot flag; the watchdog is on but not counting in its reset mode */
+	FALLBACK_H700_WDT_ARMED,
+	FALLBACK_H700_WDT_REFUSED,
+	FALLBACK_H700_WDT_OFF,
+	FALLBACK_H700_NO_FLAG,
 };
 
 /*
@@ -35,4 +39,6 @@ void fallback_report(enum fallback f);
 
 /* Give an armed watchdog its full count again, as the kernel is entered. */
 void fallback_renew(void);
+
+bool fallback_h700_armed(void);
 #endif

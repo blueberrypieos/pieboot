@@ -1,3 +1,46 @@
+pieboot (0.1.4) blueberry-pie-os; urgency=medium
+
+  * pieboot boots Allwinner H700, H616 and H618 boards with up to 1 GB of
+    RAM, which starts above the devices. It keeps BL31, /reserved-memory
+    and /memreserve/ ranges out of the kernel's RAM.
+  * On those boards pieboot.fallback=1 arms the H616 watchdog, and
+    pieboot.ramcons may lie inside a /memreserve/ entry.
+  * The RAM console's range is cleaned and invalidated before its first
+    write.
+  * On the RG40XX H, pieboot drives the RGB panel and its PWM backlight.
+    pieboot.panel=test shows LCD0's colour check and a red DE background
+    first, and renews an armed watchdog.
+  * pieboot picks the panel's 24 MHz mode nearest 60 Hz, and refuses sync
+    widths the TCON cannot hold.
+  * The panel stays off when the IOMMU is out of reset with its bus clock
+    off, as the kernel refuses that state. The display PLLs start with
+    SDM off, as the kernel requires.
+  * On the H700, pieboot sets aside a 24 MB display pool below 2 GB. The
+    panel's framebuffer and the panic region are placed after the
+    reservations come out of RAM.
+  * On the RG40XX H, pieboot leaves the mode it set up in /chosen as
+    pieboot,display-mode: the route, framebuffer, mode, sync polarity,
+    dithering and clock phase. The kernel checks it and describes the
+    boot display from it. Only this boot's pieboot,display and
+    pieboot,display-mode reach the kernel.
+  * The Miyoo Flip's DSI panel shows pieboot's screen and the kernel's
+    console. The panel's node may leave out its reset GPIO, and a
+    pie,panel-* node may leave out pie,id. One pie,panel-* node without
+    pie,id is used when no other node's ID matches, and the ID the panel
+    reads is recorded in the panel's pie,id-read property. Two such nodes
+    are refused. After a failed ID read pieboot resets the DSI host before
+    the init list. When bring-up fails after the init list has started, a
+    panel without a reset GPIO is sent display off and sleep in.
+  * pie,dsi-lane-kbps sets a panel's lane rate. 333000 stays the default,
+    and 426000 is the other rate pieboot can set.
+  * pie,init-complete marks an init list that sends its own sleep out and
+    display on. pie,init-delays gives a wait in milliseconds after each
+    packet.
+  * pie,reset-ms, pie,init-ms and pie,enable-ms set the waits after the
+    supply comes on and before the backlight.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 11 Dec 2026 03:41:02 +0000
+
 pieboot (0.1.3) blueberry-pie-os; urgency=medium
 
   * On RK3566 and RK3568 boards, HDMI shows pieboot's screen and the

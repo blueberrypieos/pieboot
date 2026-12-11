@@ -23,10 +23,19 @@ struct dsi_panel {
 	unsigned id_len;
 	struct dsi_mode mode;           /* the panel's mode nearest 60 Hz */
 	unsigned lanes;
+	uint32_t lane_kbps;
 	bool burst, sync_pulses, no_eot, lp_commands;
 	const uint8_t *init;            /* packets: data type, payload length, payload */
 	size_t init_len;
+	const uint8_t *delays;
+	bool complete;
+	uint32_t reset_ms, init_ms, enable_ms;
 };
+
+#define DSI_RESET_MS                    20
+#define DSI_INIT_MS                     120
+#define DSI_ENABLE_MS                   0
+#define DSI_WAIT_MAX_MS                 1000
 
 /* A property's value as the FDT holds it; val is NULL when the property is absent. */
 struct dsi_prop {
@@ -37,13 +46,14 @@ struct dsi_prop {
 /* The properties of one pie,panel-* node, by name without the pie, prefix. */
 struct dsi_props {
 	struct dsi_prop id, modes, mode_flags, dsi_lanes, dsi_format, dsi_flags, bus_flags, init;
+	struct dsi_prop dsi_lane_kbps, init_delays, init_complete, reset_ms, init_ms, enable_ms;
 };
 
 /*
  * The panel props describes, in *out, which points into props' values.
- * False, with *why set, when a property is missing or malformed, names
- * something unknown, or the init list holds anything but DCS and generic
- * writes.
+ * False, with *why set, when a required property is missing, a property
+ * is malformed or names something unknown, or the init list holds
+ * anything but DCS and generic writes.
  */
 bool dsi_panel_parse(const struct dsi_props *props, struct dsi_panel *out, const char **why);
 

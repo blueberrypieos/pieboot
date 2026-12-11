@@ -21,4 +21,13 @@ struct place_range {
 bool place_lowest(struct place_range ram, uint64_t low, uint64_t align, uint64_t offset,
     uint64_t size, const struct place_range *busy, unsigned n, uint64_t *out);
 
+/* Remove busy from sorted, disjoint RAM ranges; false if a split would exceed max. */
+bool place_subtract(struct place_range *ram, unsigned *n, unsigned max, struct place_range busy);
+
+bool place_in_ranges(const struct place_range *ram, unsigned nram, uint64_t low, uint64_t align,
+    uint64_t offset, uint64_t size, uint64_t guard, const struct place_range *busy, unsigned nbusy,
+    uint64_t *out);
+
+unsigned place_hole_count(const struct place_range *ram, unsigned nram, struct place_range extra);
+
 #endif

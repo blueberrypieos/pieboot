@@ -37,11 +37,15 @@ Files-Included:
  place.h
  psci.c
  psci.h
+ rgbpanel.c
+ rgbpanel.h
  rkdisplay.c
  rkdisplay.h
  rkdsi.c
  rkdsi.h
  start.S
+ sundisplay.c
+ sundisplay.h
  uart.c
  uart.h
  vop2ovl.c

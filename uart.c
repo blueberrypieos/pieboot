@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 #include "uart.h"
 #include "fbcon.h"
+#include "lib.h"
 
 /* PL011 registers. The firmware/QEMU has usually set up the baud rate. */
 #define UARTDR   0x00
@@ -87,6 +88,7 @@ ramcons_init(uint64_t base, uint64_t size)
 		ramcons_base = 0;
 		return false;
 	}
+	dcache_clean_invalidate(base, base + size);
 	ramcons_base = (volatile uint8_t *)(uintptr_t)base;
 	ramcons_cap = (uint32_t)(size - RAMCONS_HDR);
 	volatile uint32_t *hdr = (volatile uint32_t *)ramcons_base;

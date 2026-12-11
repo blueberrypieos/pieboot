@@ -3,22 +3,32 @@
 #include "uart.h"
 #include "led.h"
 #include "fbcon.h"
+#include "fallback.h"
+
+#define WATCHDOG_CHUNK  0x10000U
 
 void *
 memcpy(void *dst, const void *src, size_t n)
 {
 	uint8_t *d = dst;
 	const uint8_t *s = src;
+	bool renew = fallback_h700_armed();
 
 	if ((((uintptr_t)d | (uintptr_t)s | n) & 7) == 0) {
 		uint64_t *d8 = dst;
 		const uint64_t *s8 = src;
 		for (size_t i = 0; i < n / 8; i++) {
+			if (renew && i % (WATCHDOG_CHUNK / 8) == 0) {
+				fallback_renew();
+			}
 			d8[i] = s8[i];
 		}
 		return dst;
 	}
 	while (n--) {
+		if (renew && n % WATCHDOG_CHUNK == 0) {
+			fallback_renew();
+		}
 		*d++ = *s++;
 	}
 	return dst;
@@ -33,7 +43,11 @@ memmove(void *dst, const void *src, size_t n)
 	if (d < s || d >= s + n) {
 		return memcpy(dst, src, n);
 	}
+	bool renew = fallback_h700_armed();
 	while (n--) {
+		if (renew && n % WATCHDOG_CHUNK == 0) {
+			fallback_renew();
+		}
 		d[n] = s[n];
 	}
 	return dst;
@@ -43,15 +57,22 @@ void *
 memset(void *dst, int c, size_t n)
 {
 	uint8_t *d = dst;
+	bool renew = fallback_h700_armed();
 
 	if (c == 0 && (((uintptr_t)d | n) & 7) == 0) {
 		uint64_t *d8 = dst;
 		for (size_t i = 0; i < n / 8; i++) {
+			if (renew && i % (WATCHDOG_CHUNK / 8) == 0) {
+				fallback_renew();
+			}
 			d8[i] = 0;
 		}
 		return dst;
 	}
 	while (n--) {
+		if (renew && n % WATCHDOG_CHUNK == 0) {
+			fallback_renew();
+		}
 		*d++ = (uint8_t)c;
 	}
 	return dst;
@@ -356,8 +377,12 @@ dcache_clean_invalidate(uint64_t start, uint64_t end)
 	uint64_t ctr;
 	__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
 	uint64_t line = 4ULL << ((ctr >> 16) & 0xf);    /* DminLine, in words */
+	bool renew = fallback_h700_armed();
 	__asm__ volatile ("dsb sy" ::: "memory");
 	for (uint64_t a = start & ~(line - 1); a < end; a += line) {
+		if (renew && a % WATCHDOG_CHUNK == 0) {
+			fallback_renew();
+		}
 		__asm__ volatile ("dc civac, %0" :: "r"(a) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");

@@ -85,6 +85,7 @@ static uint64_t dw_base;
 
 static const char *const wdt_keys[] = {
 	"snps,dw-wdt", "brcm,bcm2835-pm-wdt", "brcm,bcm2711-pm", "brcm,bcm2712-pm",
+	"allwinner,sun50i-h616-wdt", "allwinner,sun6i-a31-wdt",
 };
 
 static bool
@@ -177,6 +178,66 @@ arm_dw_watchdog(const struct fdt *fdt)
 	return FALLBACK_WDT_ARMED;
 }
 
+enum {
+	SUN_CTRL = 0x10, SUN_CFG = 0x14, SUN_MODE = 0x18,
+	SUN_RELOAD = (0xa57U << 1) | 1U, SUN_16S = 11U << 4,
+};
+
+static uint64_t sun_base;
+
+bool
+fallback_h700_armed(void)
+{
+	return sun_base != 0;
+}
+
+static bool
+sun_soc(const struct fdt *fdt)
+{
+	return fdt_is_compatible(fdt->root, "allwinner,sun50i-h700") ||
+	       fdt_is_compatible(fdt->root, "allwinner,sun50i-h616") ||
+	       fdt_is_compatible(fdt->root, "allwinner,sun50i-h618");
+}
+
+static bool
+sun_published(const struct fdt *fdt, const struct fdt_node *n)
+{
+	for (const struct fdt_node *p = n; p && p != fdt->root; p = p->parent) {
+		const char *status = fdt_prop_str(p, "status");
+		if ((status && strcmp(status, "okay") && strcmp(status, "ok")) ||
+		    fdt_prop(p, "AAPL,ignore") || prop_has(p, "device_type", "associated-service")) {
+			return false;
+		}
+		if (p != n && (p->parent != fdt->root || is_toplevel_skipped(p) ||
+		    !fdt_is_compatible(p, "simple-bus"))) {
+			return false;
+		}
+	}
+	return n->parent == fdt->root || (n->parent && n->parent->parent == fdt->root);
+}
+
+static enum fallback
+arm_sun_watchdog(const struct fdt *fdt)
+{
+	struct fdt_node *wdt = NULL;
+	unsigned count = 0;
+	uint64_t base, size;
+	count_watchdogs(fdt->root, &wdt, &count);
+	if (count != 1 || !fdt_is_compatible(wdt, "allwinner,sun50i-h616-wdt") ||
+	    !sun_published(fdt, wdt) || !fdt_reg(wdt, 0, &base, &size) ||
+	    base != 0x030090a0 || size < SUN_MODE + 4) {
+		return FALLBACK_H700_WDT_REFUSED;
+	}
+	pm_write(base + SUN_CFG, (pm_read(base + SUN_CFG) & ~3U) | 1U);
+	pm_write(base + SUN_MODE, (pm_read(base + SUN_MODE) & ~0xf0U) | SUN_16S | 1U);
+	pm_write(base + SUN_CTRL, SUN_RELOAD);
+	if ((pm_read(base + SUN_MODE) & 0xf1U) != (SUN_16S | 1U) || (pm_read(base + SUN_CFG) & 3U) != 1U) {
+		return FALLBACK_H700_WDT_OFF;
+	}
+	sun_base = base;
+	return FALLBACK_H700_WDT_ARMED;
+}
+
 void
 fallback_renew(void)
 {
@@ -185,6 +246,9 @@ fallback_renew(void)
 	}
 	if (dw_base) {
 		pm_write(dw_base + DW_CRR, DW_CRR_RESTART);
+	}
+	if (sun_base) {
+		pm_write(sun_base + SUN_CTRL, SUN_RELOAD);
 	}
 }
 
@@ -197,6 +261,9 @@ fallback_arm(const struct fdt *fdt, const char *mode)
 	bool watchdog = !strcmp(mode, "1");
 	if (!watchdog && strcmp(mode, "flag")) {
 		return FALLBACK_BAD_VALUE;
+	}
+	if (sun_soc(fdt)) {
+		return watchdog ? arm_sun_watchdog(fdt) : FALLBACK_H700_NO_FLAG;
 	}
 	if (!mbox_init(fdt)) {
 		if (!watchdog) {
@@ -258,6 +325,19 @@ fallback_report(enum fallback f)
 		break;
 	case FALLBACK_WDT_UNCHECKED:
 		printf("pieboot: fallback: the watchdog is on but does not count in its reset mode; a hang may stay hung\n");
+		break;
+	case FALLBACK_H700_WDT_ARMED:
+		printf("H700: watchdog armed 16 s, registers checked\n");
+		printf("H700: no fallback boot flag is available\n");
+		break;
+	case FALLBACK_H700_WDT_REFUSED:
+		printf("H700: watchdog refused DT match or publication\n");
+		break;
+	case FALLBACK_H700_WDT_OFF:
+		printf("H700: watchdog register check failed\n");
+		break;
+	case FALLBACK_H700_NO_FLAG:
+		printf("H700: fallback flag refused, no boot flag\n");
 		break;
 	}
 	if (f != FALLBACK_OFF && f != FALLBACK_BAD_VALUE && f != FALLBACK_MBOX_TIMEOUT && mbox_timed_out()) {

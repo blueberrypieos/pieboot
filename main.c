@@ -34,6 +34,7 @@
 #include "place.h"
 #include "rkdisplay.h"
 #include "rkdsi.h"
+#include "sundisplay.h"
 
 #define SZ_16K           0x4000ULL
 #define SZ_2M            0x200000ULL
@@ -157,11 +158,13 @@ open_payload(const uint8_t *p, size_t size, struct payload *out)
 /* --- machine description ----------------------------------------------------- */
 
 #define MAX_RAM_RANGES  8
+#define KERNEL_DRAM_HOLES_MAX  4
+#define H700_KERNEL_PAGE  0x1000ULL
 
 struct machine {
 	struct fdt fdt;
 	uint64_t ram_base, ram_size;    /* span of all RAM ranges */
-	struct range { uint64_t base, end; } ram[MAX_RAM_RANGES];
+	struct place_range ram[MAX_RAM_RANGES];
 	unsigned nram;                  /* sorted, merged /memory ranges */
 	uint64_t initrd_start, initrd_end;
 	uint64_t timebase;
@@ -177,6 +180,14 @@ struct machine {
 	uint64_t panic_pa, panic_size;  /* the panic region (/pram), if any */
 	uint64_t pool_pa, pool_size;    /* the display pool (carve_display_pool), if any */
 };
+
+static bool
+h700(const struct fdt *fdt)
+{
+	return fdt_is_compatible(fdt->root, "allwinner,sun50i-h700") ||
+	       fdt_is_compatible(fdt->root, "allwinner,sun50i-h616") ||
+	       fdt_is_compatible(fdt->root, "allwinner,sun50i-h618");
+}
 
 /*
  * A /defaults pmap-io-ranges entry (xnu's pmap_io_range_t): physical memory
@@ -1001,6 +1012,13 @@ build_adt(struct machine *m, uint64_t ramdisk_pa, uint64_t ramdisk_size)
 	if (m->ramcons[1]) {
 		adt_set(chosen, "pieboot,ramcons", m->ramcons, sizeof(m->ramcons));
 	}
+	static const char *const display_props[] = { "pieboot,display", "pieboot,display-mode" };
+	for (unsigned i = 0; i < sizeof(display_props) / sizeof(display_props[0]); i++) {
+		const struct fdt_prop *p = fchosen ? fdt_prop(fchosen, display_props[i]) : NULL;
+		if (p) {
+			adt_set(chosen, p->name, p->val, p->len);
+		}
+	}
 	/*
 	 * DEVELOPMENT kernels panic when interrupts stay masked or preemption
 	 * stays disabled longer than a timeout in timer ticks, sized for
@@ -1165,7 +1183,51 @@ overlaps(uint64_t base, uint64_t size, uint64_t b, uint64_t s)
 static bool
 ramcons_clear(const struct fdt *fdt, const void *blob, const char *args, size_t len, uint64_t base, uint64_t size)
 {
-	if (!outside_ram(fdt, base, size)) {
+	if (h700(fdt)) {
+		if (!size || base > UINT64_MAX - size || (base & 3) || base < 0x40040000 ||
+		    base + size > 0x80000000) {
+			return false;
+		}
+		bool held = false, in_ram = false;
+		for (unsigned i = 0; i < fdt->nreserves; i++) {
+			uint64_t b = fdt->reserves[i].addr, s = fdt->reserves[i].size;
+			if (s && b <= UINT64_MAX - s && base >= b && base + size <= b + s) {
+				held = true;
+			}
+		}
+		for (struct fdt_node *n = fdt->root->child; n; n = n->sibling) {
+			const char *type = fdt_prop_str(n, "device_type");
+			if (!type || strcmp(type, "memory")) {
+				continue;
+			}
+			for (unsigned i = 0; i < fdt_reg_count(n); i++) {
+				uint64_t b, s;
+				if (fdt_reg(n, i, &b, &s) && s && b <= UINT64_MAX - s && base >= b && base + size <= b + s) {
+					in_ram = true;
+				}
+			}
+		}
+		if (!held || !in_ram) {
+			return false;
+		}
+		struct fdt_node *parent = fdt_path(fdt, "/reserved-memory");
+		for (struct fdt_node *n = parent ? parent->child : NULL; n; n = n->sibling) {
+			const char *status = fdt_prop_str(n, "status");
+			if (status && strcmp(status, "okay") && strcmp(status, "ok")) {
+				continue;
+			}
+			unsigned count = fdt_reg_count(n);
+			if (!count && fdt_prop(n, "no-map")) {
+				return false;
+			}
+			for (unsigned i = 0; i < count; i++) {
+				uint64_t b, s;
+				if (!fdt_reg(n, i, &b, &s) || b > UINT64_MAX - s || overlaps(base, size, b, s)) {
+					return false;
+				}
+			}
+		}
+	} else if (!outside_ram(fdt, base, size)) {
 		return false;
 	}
 	if (overlaps(base, size, (uint64_t)(uintptr_t)__image_start, (uint64_t)(__image_end - __image_start)) ||
@@ -1292,6 +1354,8 @@ scan_dmapool(const char *args, size_t len, uint64_t *size)
  */
 #define DISPLAY_POOL_REACH      0x40000000ULL
 #define DISPLAY_POOL_BCM2711    (96ULL << 20)
+#define DISPLAY_POOL_H700_REACH 0x80000000ULL
+#define DISPLAY_POOL_H700       (24ULL << 20)
 
 /* A /memreserve/ entry that lies within the FDT or the initrd: a bootloader reserving what it loaded for the OS. */
 static bool
@@ -1304,7 +1368,10 @@ reserves_loaded(const struct machine *m, uint64_t base, uint64_t end)
 static void
 carve_display_pool(struct machine *m, const char *fdt_args, const struct payload *pl, const struct Boot_Video *video)
 {
-	uint64_t size = fdt_is_compatible(m->fdt.root, "brcm,bcm2711") ? DISPLAY_POOL_BCM2711 : 0;
+	bool sun = h700(&m->fdt);
+	uint64_t size = fdt_is_compatible(m->fdt.root, "brcm,bcm2711") ? DISPLAY_POOL_BCM2711 :
+	    sun ? DISPLAY_POOL_H700 : 0;
+	uint64_t reach = sun ? DISPLAY_POOL_H700_REACH : DISPLAY_POOL_REACH;
 	scan_dmapool(fdt_args, fdt_args ? strlen(fdt_args) + 1 : 0, &size);
 	scan_dmapool(pl->bootargs, pl->bootargs_size, &size);
 	if (!size) {
@@ -1327,13 +1394,13 @@ carve_display_pool(struct machine *m, const char *fdt_args, const struct payload
 	}
 	uint64_t base;
 	if (!place_lowest(ram, (uint64_t)(uintptr_t)__image_end, SZ_2M, 0, size, busy, nbusy, &base) ||
-	    base + size > DISPLAY_POOL_REACH) {
+	    base + size > reach) {
 		printf("pieboot: no display pool of %lu MB: no room for it below the kernel\n", size >> 20);
 		return;
 	}
 	/* The lowest the kernel can start above the pool (place_kernel), at worst a block later. */
-	uint64_t floor = MAX(base + size, KERNEL_L2_BLOCK);
-	for (unsigned i = 0; i < nreserves; i++) {
+	uint64_t floor = MAX(base + size, sun ? ram.base + KERNEL_L2_BLOCK : KERNEL_L2_BLOCK);
+	for (unsigned i = 0; !sun && i < nreserves; i++) {
 		floor = MAX(floor, busy[i].end);
 	}
 	floor += KERNEL_L2_BLOCK;
@@ -1392,7 +1459,7 @@ place_kernel(const struct machine *m, const struct Boot_Video *video, uint64_t v
 
 	printf("pieboot: pieboot 0x%lx-0x%lx, FDT 0x%lx-0x%lx, initrd 0x%lx-0x%lx\n",
 	    (uint64_t)(uintptr_t)__image_start, low, fdt.base, fdt.end, initrd.base, initrd.end);
-	low = MAX(low, KERNEL_L2_BLOCK);
+	low = MAX(low, h700(&m->fdt) ? ram.base + KERNEL_L2_BLOCK : KERNEL_L2_BLOCK);
 	if (m->pool_size) {
 		low = MAX(low, m->pool_pa + m->pool_size);
 	}
@@ -1402,7 +1469,9 @@ place_kernel(const struct machine *m, const struct Boot_Video *video, uint64_t v
 		if (end <= ram.base || base >= ram.end || reserves_loaded(m, base, end)) {
 			continue;
 		}
-		low = MAX(low, end);
+		if (!h700(&m->fdt)) {
+			low = MAX(low, end);
+		}
 	}
 	if (video && video->v_rowBytes && video->v_height) {
 		uint64_t fb = video->v_baseAddr, guard = m->ram_size / 32;
@@ -1415,6 +1484,13 @@ place_kernel(const struct machine *m, const struct Boot_Video *video, uint64_t v
 	 * physBase is congruent to virtBase modulo the block.
 	 */
 	uint64_t phys_base;
+	if (h700(&m->fdt)) {
+		if (!place_in_ranges(m->ram, m->nram, low, KERNEL_L2_BLOCK,
+		    virt_base & (KERNEL_L2_BLOCK - 1), size, m->ram_size / 32, busy, nbusy, &phys_base)) {
+			panic("H700: no RAM range fits the kernel and bootstrap guard");
+		}
+		return phys_base;
+	}
 	if (!place_lowest(ram, low, KERNEL_L2_BLOCK, virt_base & (KERNEL_L2_BLOCK - 1), size, busy, nbusy,
 	    &phys_base)) {
 		panic("not enough memory for the kernel image (%lu MB in 0x%lx-0x%lx above 0x%lx)",
@@ -1425,7 +1501,7 @@ place_kernel(const struct machine *m, const struct Boot_Video *video, uint64_t v
 
 /* Every range of every /memory node into r, at most max of them; how many. */
 static unsigned
-fdt_memory(const struct fdt *fdt, struct range *r, unsigned max)
+fdt_memory(const struct fdt *fdt, struct place_range *r, unsigned max)
 {
 	unsigned n = 0;
 	for (struct fdt_node *c = fdt->root->child; c; c = c->sibling) {
@@ -1447,11 +1523,11 @@ fdt_memory(const struct fdt *fdt, struct range *r, unsigned max)
 
 /* The n ranges sorted by base, those that touch merged; how many are left. */
 static unsigned
-merge_ram(struct range *r, unsigned n)
+merge_ram(struct place_range *r, unsigned n)
 {
 	for (unsigned i = 1; i < n; i++) {             /* insertion sort by base */
 		for (unsigned j = i; j > 0 && r[j].base < r[j - 1].base; j--) {
-			struct range t = r[j];
+			struct place_range t = r[j];
 			r[j] = r[j - 1];
 			r[j - 1] = t;
 		}
@@ -1465,6 +1541,131 @@ merge_ram(struct range *r, unsigned n)
 		}
 	}
 	return merged;
+}
+
+static bool
+h700_fail(bool strict, const char *why)
+{
+	if (strict) {
+		panic("%s", why);
+	}
+	return false;
+}
+
+static bool
+h700_reserve(const struct machine *m, struct place_range *ram, unsigned *nram, uint64_t base, uint64_t size,
+    bool strict)
+{
+	if (!size || base > UINT64_MAX - size || base + size > UINT64_MAX - (SZ_16K - 1)) {
+		return h700_fail(strict, "H700: invalid reservation");
+	}
+	struct place_range busy = { ALIGN_DOWN(base, SZ_16K), ALIGN_UP(base + size, SZ_16K) };
+	if (strict) {
+		printf("H700: reserve 0x%lx-0x%lx\n", busy.base, busy.end);
+	}
+	if (overlaps(busy.base, busy.end - busy.base, (uint64_t)(uintptr_t)__image_start,
+	    (uint64_t)(__image_end - __image_start)) ||
+	    overlaps(busy.base, busy.end - busy.base, m->fdt.pa, m->fdt.size) ||
+	    overlaps(busy.base, busy.end - busy.base, m->initrd_start, m->initrd_end - m->initrd_start)) {
+		return h700_fail(strict, "H700: reserved memory overlaps boot files");
+	}
+	if (!place_subtract(ram, nram, MAX_RAM_RANGES, busy)) {
+		return h700_fail(strict, "H700: too many reserved RAM ranges");
+	}
+	if (!*nram) {
+		return h700_fail(strict, "H700: reservations leave no RAM");
+	}
+	return true;
+}
+
+/*
+ * Takes BL31, the /memreserve/ entries and the enabled /reserved-memory
+ * ranges out of ram. strict: print each and panic on a bad one; otherwise
+ * return false.
+ */
+static bool
+h700_take_reserved(const struct machine *m, struct place_range *ram, unsigned *nram, bool strict)
+{
+	for (unsigned i = 0; i < *nram; i++) {
+		if (ram[i].base < 0x40000000 || ram[i].end > 0x80000000 || ram[i].end <= ram[i].base) {
+			return h700_fail(strict, "H700: RAM outside 0x40000000-0x80000000");
+		}
+	}
+	if (!h700_reserve(m, ram, nram, 0x40000000, 0x40000, strict)) {
+		return false;
+	}
+	for (unsigned i = 0; i < m->fdt.nreserves; i++) {
+		uint64_t base = m->fdt.reserves[i].addr, size = m->fdt.reserves[i].size;
+		if (size && base > UINT64_MAX - size) {
+			return h700_fail(strict, "H700: overflowing memreserve");
+		}
+		if (size && !reserves_loaded(m, base, base + size) && !h700_reserve(m, ram, nram, base, size, strict)) {
+			return false;
+		}
+	}
+	struct fdt_node *parent = fdt_path(&m->fdt, "/reserved-memory");
+	for (struct fdt_node *n = parent ? parent->child : NULL; n; n = n->sibling) {
+		const char *status = fdt_prop_str(n, "status");
+		if (status && strcmp(status, "okay") && strcmp(status, "ok")) {
+			continue;
+		}
+		unsigned count = fdt_reg_count(n);
+		if (!count && fdt_prop(n, "no-map")) {
+			return h700_fail(strict, "H700: no-map reservation has no reg");
+		}
+		for (unsigned i = 0; i < count; i++) {
+			uint64_t base, size;
+			if (!fdt_reg(n, i, &base, &size)) {
+				return h700_fail(strict, "H700: reservation address is invalid");
+			}
+			if (!h700_reserve(m, ram, nram, base, size, strict)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static void
+h700_memory(struct machine *m)
+{
+	if (!h700(&m->fdt)) {
+		return;
+	}
+	printf("H700: H700 memory handoff\n");
+	h700_take_reserved(m, m->ram, &m->nram, true);
+}
+
+static void
+h700_check_holes(const struct machine *m, const struct Boot_Video *video)
+{
+	if (!h700(&m->fdt)) {
+		return;
+	}
+	struct place_range fb = { 0, 0 };
+	unsigned holes = place_hole_count(m->ram, m->nram, fb);
+	if (holes > KERNEL_DRAM_HOLES_MAX) {
+		panic("H700: %u DRAM holes, kernel supports at most %u", holes, KERNEL_DRAM_HOLES_MAX);
+	}
+	if (video && video->v_baseAddr && video->v_rowBytes && video->v_height) {
+		uint64_t base = video->v_baseAddr & ~1ULL;
+		if (video->v_rowBytes > UINT64_MAX / video->v_height) {
+			panic("H700: overflowing framebuffer");
+		}
+		uint64_t size = video->v_rowBytes * video->v_height;
+		if (size > UINT64_MAX - (H700_KERNEL_PAGE - 1) || base > UINT64_MAX - size - (H700_KERNEL_PAGE - 1)) {
+			panic("H700: overflowing framebuffer");
+		}
+		fb.base = ALIGN_DOWN(base, H700_KERNEL_PAGE);
+		fb.end = ALIGN_UP(base + size, H700_KERNEL_PAGE);
+		uint64_t dram_end = MAX(m->ram_base + m->ram_size, m->panic_pa + m->panic_size);
+		if (fb.base >= m->ram_base && fb.end <= dram_end) {
+			holes = place_hole_count(m->ram, m->nram, fb);
+		}
+	}
+	if (holes > KERNEL_DRAM_HOLES_MAX) {
+		panic("H700: %u DRAM holes with framebuffer, kernel supports at most %u", holes, KERNEL_DRAM_HOLES_MAX);
+	}
 }
 
 /* A bundle's boot-args, before open_payload() checks the bundle; NULL if it has none. */
@@ -1493,7 +1694,8 @@ peek_bootargs(uint64_t start, uint64_t end, size_t *len)
  * HDMI on RK3566 and RK3568 boards (rkdisplay.c), else the built-in DSI
  * panel (rkdsi.c), with pieboot.hdmi=, pieboot.panel= and -v from the FDT's
  * boot-args or the bundle's: a framebuffer just below the panic region,
- * which pieboot_main() places at the top of the last RAM range, clear of
+ * which pieboot_main() places at the top of the last RAM range, on the H700
+ * once the reservations are out of RAM, clear of
  * pieboot, the FDT, the initrd, the /memreserve/ entries and the enabled
  * /reserved-memory ranges. The panel is dark while HDMI has the console.
  * Not with pieboot.addmem or pieboot.memhole, which change the RAM ranges.
@@ -1503,7 +1705,8 @@ rk_display(struct machine *m, const char *fdt_args, size_t fdt_args_size, bool v
     uint64_t *fb_size)
 {
 	bool hdmi = rk_hdmi_board(&m->fdt), panel = rk_panel_board(&m->fdt);
-	if (fdt_find_compatible(m->fdt.root, "simple-framebuffer") || (!hdmi && !panel)) {
+	bool sun = sun_display_board(&m->fdt);
+	if (fdt_find_compatible(m->fdt.root, "simple-framebuffer") || (!hdmi && !panel && !sun)) {
 		return;
 	}
 	struct fdt_node *chosen = fdt_path(&m->fdt, "/chosen");
@@ -1519,7 +1722,7 @@ rk_display(struct machine *m, const char *fdt_args, size_t fdt_args_size, bool v
 		if (hdmi) {
 			printf("pieboot: HDMI: not with pieboot.addmem or pieboot.memhole; HDMI left off\n");
 		}
-		if (panel) {
+		if (panel || sun) {
 			printf("pieboot: panel: not with pieboot.addmem or pieboot.memhole; the panel left off\n");
 		}
 		return;
@@ -1529,12 +1732,16 @@ rk_display(struct machine *m, const char *fdt_args, size_t fdt_args_size, bool v
 	bootarg(fdt_args, fdt_args_size, "pieboot.panel=", panel_opts, sizeof(panel_opts));
 	bootarg(bundle_args, bundle_args_size, "pieboot.panel=", panel_opts, sizeof(panel_opts));
 
-	struct range ram[MAX_RAM_RANGES];
+	struct place_range ram[MAX_RAM_RANGES];
 	unsigned n = merge_ram(ram, fdt_memory(&m->fdt, ram, MAX_RAM_RANGES));
+	if (sun && n && !h700_take_reserved(m, ram, &n, false)) {
+		printf("pieboot: panel: the H700 reservations leave no usable RAM; the panel left off\n");
+		return;
+	}
 	if (!n) {
 		return;
 	}
-	struct range *top = &ram[n - 1];
+	struct place_range *top = &ram[n - 1];
 	uint64_t end = top->end;
 	if (top->end - top->base > 2 * PANIC_REGION_SIZE) {
 		end = ALIGN_DOWN(top->end - PANIC_REGION_SIZE, SZ_16K);
@@ -1573,6 +1780,23 @@ rk_display(struct machine *m, const char *fdt_args, size_t fdt_args_size, bool v
 	if (panel) {
 		rk_panel(&m->fdt, panel_opts[0] ? panel_opts : NULL, v, (struct place_range){ top->base, end }, busy, nbusy,
 		    fb, fb_size);
+	}
+	if (sun) {
+		sun_display(&m->fdt, panel_opts[0] ? panel_opts : NULL, v, (struct place_range){ top->base, end }, busy,
+		    nbusy, fb, fb_size);
+	}
+}
+
+/* The FDT's own pieboot,display* properties: only what this boot's display code adds reaches the kernel. */
+static void
+drop_display_props(struct fdt_node *chosen)
+{
+	for (struct fdt_prop **p = chosen ? &chosen->props : NULL; p && *p;) {
+		if (!strncmp((*p)->name, "pieboot,display", 15)) {
+			*p = (*p)->next;
+		} else {
+			p = &(*p)->next;
+		}
 	}
 }
 
@@ -1640,6 +1864,9 @@ pieboot_main(void *fdt_blob)
 	bool verbose = bootflag(fdt_bootargs, fdt_bootargs_size, "-v");
 	static struct Boot_Video video;
 	uint64_t rk_fb = 0, rk_fb_size = 0;
+	m.initrd_start = chosen_addr(chosen, "linux,initrd-start");
+	m.initrd_end = chosen_addr(chosen, "linux,initrd-end");
+	drop_display_props(chosen);
 	rk_display(&m, fdt_bootargs, fdt_bootargs_size, verbose, &rk_fb, &rk_fb_size);
 	bool have_video = dt_framebuffer(&m.fdt, &video) || (mbox_init(&m.fdt) && mbox_framebuffer(&video));
 	if (have_video) {
@@ -1657,17 +1884,27 @@ pieboot_main(void *fdt_blob)
 		    video.v_width, video.v_height, video.v_rowBytes, video.v_depth & 0xff);
 	}
 	fallback_report(fallback);
+	if (h700(&m.fdt)) {
+		printf("H700: H700 Cortex-A53 GICv2\n");
+		if (m.ramcons[1]) {
+			printf("H700: RAM console 0x%lx size 0x%lx in a memreserve\n", m.ramcons[0], m.ramcons[1]);
+		} else {
+			printf("H700: no RAM console\n");
+		}
+	}
 	if (ramcons_bad) {
-		printf("pieboot: pieboot.ramcons must name 13 bytes to 256 MB, 4-byte aligned, outside RAM and the boot files; "
-		    "no RAM console\n");
+		if (h700(&m.fdt)) {
+			printf("H700: RAM console needs reserved DRAM clear of firmware and boot files\n");
+		} else {
+			printf("pieboot: pieboot.ramcons must name 13 bytes to 256 MB, 4-byte aligned, outside RAM and the boot files; "
+			    "no RAM console\n");
+		}
 	}
 	if (m.uart && !uart_working()) {
 		printf("pieboot: the serial console's UART does not take output; serial is off\n");
 	}
 	m.shim_psci = psci_setup(&m.fdt, current_el());
 
-	m.initrd_start = chosen_addr(chosen, "linux,initrd-start");
-	m.initrd_end = chosen_addr(chosen, "linux,initrd-end");
 	if (!m.initrd_start || m.initrd_end <= m.initrd_start) {
 		panic_nokernel("no initrd: load the xnu kernel or bundle as the initrd");
 	}
@@ -1696,6 +1933,7 @@ pieboot_main(void *fdt_blob)
 	m.nram = merge_ram(m.ram, m.nram);
 	scan_memhole(&m, fdt_bootargs, fdt_bootargs ? strlen(fdt_bootargs) + 1 : 0);
 	scan_memhole(&m, pl.bootargs, pl.bootargs_size);
+	h700_memory(&m);
 	/* RAM that pieboot.addmem added: the RAM console must stay clear of it too. */
 	for (unsigned i = 0; m.ramcons[1] && i < m.nram; i++) {
 		if (overlaps(m.ramcons[0], m.ramcons[1], m.ram[i].base, m.ram[i].end - m.ram[i].base)) {
@@ -1709,12 +1947,15 @@ pieboot_main(void *fdt_blob)
 	 * The panic region: the top of the last RAM range, above the memory the
 	 * kernel manages, so that a panic log survives a warm reset.
 	 */
-	struct range *last = &m.ram[m.nram - 1];
+	struct place_range *last = &m.ram[m.nram - 1];
 	if (last->end - last->base > 2 * PANIC_REGION_SIZE) {
 		m.panic_size = PANIC_REGION_SIZE;
 		m.panic_pa = ALIGN_DOWN(last->end - m.panic_size, SZ_16K);
 		last->end = m.panic_pa;
-		show_previous_panic(&m, fallback != FALLBACK_ARMED);
+		show_previous_panic(&m, fallback != FALLBACK_ARMED && fallback != FALLBACK_H700_WDT_ARMED);
+	}
+	if (fallback == FALLBACK_H700_WDT_ARMED) {
+		fallback_renew();
 	}
 	if (rk_fb_size) {
 		if (last->end == rk_fb + rk_fb_size && rk_fb > last->base) {
@@ -1726,6 +1967,7 @@ pieboot_main(void *fdt_blob)
 	}
 	m.ram_base = m.ram[0].base;
 	m.ram_size = m.ram[m.nram - 1].end - m.ram_base;
+	h700_check_holes(&m, have_video ? &video : NULL);
 	for (unsigned i = 0; i < m.nram; i++) {
 		printf("pieboot: RAM 0x%lx-0x%lx\n", m.ram[i].base, m.ram[i].end);
 	}
@@ -1762,6 +2004,9 @@ pieboot_main(void *fdt_blob)
 	 * the device tree, the RAM disk and boot_args.
 	 */
 	mbox_init(&m.fdt);
+	if (fallback == FALLBACK_H700_WDT_ARMED) {
+		fallback_renew();
+	}
 	struct adt_node *adt = build_adt(&m, 0, pl.ramdisk_size);
 	uint64_t dt_size = adt_size(adt);
 	uint64_t dt_off = ALIGN_UP(k.vend - virt_base, SZ_16K);
@@ -1777,6 +2022,10 @@ pieboot_main(void *fdt_blob)
 	uint64_t ba_pa = phys_base + ba_off;
 	uint64_t top = phys_base + top_off;
 	printf("pieboot: physBase 0x%lx virtBase 0x%lx\n", phys_base, virt_base);
+	if (h700(&m.fdt)) {
+		printf("H700: kernel 0x%lx-0x%lx\n", phys_base, top);
+		printf("H700: IO 0x%lx-0x%lx\n", m.io_base, m.io_end);
+	}
 	/* Nothing cached for this memory may land on top of what pieboot writes there. */
 	dcache_clean_invalidate(phys_base, top);
 	macho_load(&k, virt_base, phys_base);
