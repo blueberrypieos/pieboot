@@ -392,11 +392,17 @@ dcache_clean_invalidate(uint64_t start, uint64_t end)
 static uint8_t heap[4 << 20] __attribute__((aligned(16)));
 static size_t heap_used;
 
+size_t
+balloc_remaining(void)
+{
+	return sizeof(heap) - heap_used;
+}
+
 void *
 balloc(size_t size)
 {
 	size = ALIGN_UP(size, 16);
-	if (heap_used + size > sizeof(heap)) {
+	if (size > balloc_remaining()) {
 		panic("out of boot heap (%zu bytes requested)", size);
 	}
 	void *p = &heap[heap_used];

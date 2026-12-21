@@ -44,11 +44,12 @@ layouts and `vop2ovl-test.c`'s cases.
    from the kernel's physical base up, so RAM below it is lost; the FDT
    and the initrd may lie above it, as on the Pi 4 and Pi 5, whose
    firmware leaves them just below `0x2F000000`, and become free memory
-   once the kernel runs (pieboot has copied what it needs from them). On
-   those boards the kernel goes at 48 MB (on the Pi 4 at 112 MB, above its
-   display pool). The base is congruent to the
-   kernel's virtual base modulo 32 MB, since the kernel's bootstrap page
-   tables map it with L2 blocks.
+   once the kernel runs (pieboot has copied what it needs from them).
+   With the default pools starting at 8 MB, the kernel typically starts
+   at 112 MB on the Pi 4 and 80 MB on the Pi 5. Without a pool it can
+   start at 48 MB. The base is congruent to the kernel's virtual base
+   modulo 32 MB, since the kernel's bootstrap page tables map it with
+   L2 blocks.
    On Allwinner H700, H616 and H618 boards, RAM starts at `0x40000000`,
    above the devices. There pieboot takes out of RAM the BL31 window
    `0x40000000` to `0x40040000`, every enabled `/reserved-memory` range
@@ -118,25 +119,32 @@ Other details of the converted tree:
     pairs, for the record (`ioreg -p IODeviceTree -n chosen`).
 - **`/options`** is added, empty; IOKit publishes NVRAM there.
 - **Display pool:** RAM set aside for the buffers a display scans out,
-  which the IOSurface kext (1.3 and later) hands out: on the BCM2711, whose
-  display reaches only the low GB, 96 MB by default, and 24 MB on H700,
-  H616 and H618 boards. Other boards get none. `pieboot.dmapool=SIZE`
-  sets the size. Without it, wired pages
-  scattered through the low GB leave xnu's contiguous allocator no 4K buffer's run
-  there minutes after a boot, and soon no 1080p one. It lies low in the
+  which the IOSurface kext (1.3 and later) hands out. By default it is
+  96 MB on the BCM2711, 64 MB on the BCM2712, and 24 MB on RK3566, H700,
+  H616 and H618 boards. Other boards get none. `pieboot.dmapool=SIZE` sets the
+  size. Without it, wired pages scattered through the low GB leave xnu's
+  contiguous allocator no 4K buffer's run there minutes after a boot, and
+  soon no 1080p one. On the other boards scan-out allocations fail the same
+  way after hours. It lies low in the
   first RAM range, in the lowest gap above pieboot that holds it on a 2 MB
-  boundary, clear of the `/memreserve/` entries (it may cover the FDT and
-  the initrd, and an entry that only reserves either) and a framebuffer,
-  and the kernel goes above it, so the VM never has it. It is published as
+  boundary. It avoids the framebuffer, fixed ranges of enabled
+  `/reserved-memory` nodes and `/memreserve/` entries. It may cover the FDT
+  and the initrd and entries that reserve only those files. The kernel
+  goes above the pool, so the VM never has it. pieboot compares layouts
+  with and without the pool. To keep the pool, the kernel, device tree
+  and RAM disk must still fit. The kernel must start in the lower half
+  of the first RAM range. Its base may rise by at most the pool size
+  rounded up to a multiple of 32 MB. If pieboot drops the pool, it logs why.
+  Otherwise it publishes the pool as
   `/chosen pieboot,display-pool` (`{u64 base, u64 size}`) and as a
   write-combined `/defaults pmap-io-ranges` entry (`{u64 base, u64 size,
   u32 wimg, u32 signature}`: `VM_WIMG_WCOMB`, `'DPOL'`): xnu maps memory
   it does not manage as a device's whatever cache mode IOKit asks for,
   unless such an entry says otherwise, and those entries must lie outside
   the memory it manages (so the pool cannot be a DRAM hole above the
-  kernel). None is carved where the kernel's worst-case start above it
-  lies in the top half of the first RAM range, or where it would reach
-  above 1 GB, or above 2 GB on H700, H616 and H618 boards.
+  kernel). The pool must lie within the display's reach. That is the
+  first 1 GB on the BCM2711, 2 GB on H700, H616 and H618 boards, and
+  4 GB on the BCM2712 and RK3566.
 - **`pieboot,dma-ranges`**, on a device whose bus reaches RAM at other
   addresses than the CPU's: the FDT `dma-ranges` of every bus level above
   it, composed, as `{u64 CPU address, u64 bus address, u64 size}` triples.
@@ -398,8 +406,10 @@ pieboot reads these from the FDT's `bootargs` and the bundle's:
 - `pieboot.addmem=BASE,SIZE`: RAM the firmware does not report.
 - `pieboot.memhole=BASE,SIZE`: a range to take out of RAM.
 - `pieboot.dmapool=SIZE`: the display pool's size, in bytes or with K, M
-  or G (`96M`); 0 for none. By default 96 MB on the BCM2711, none
-  elsewhere.
+  or G, as in `64M`. Use 0 for none. The default is 96 MB on the BCM2711,
+  64 MB on the BCM2712, 24 MB on RK3566, H700, H616 and H618 boards, and
+  none elsewhere. If the value is invalid or overflows, pieboot logs a
+  warning and uses the board default.
 - `pieboot.fallback=1` or `pieboot.fallback=flag`: a fallback boot, below.
   It is read from the FDT's `bootargs` only.
 - `pieboot.hdmi=LIST`: HDMI on RK3566 and RK3568 boards, a comma-separated

@@ -1,3 +1,14 @@
+pieboot (0.1.5) blueberry-pie-os; urgency=medium
+
+  * pieboot sets aside a 24 MiB display pool on RK3566 boards, and a
+    64 MiB one below 4 GB on the BCM2712.
+  * pieboot drops the display pool if the boot files need the space.
+  * pieboot keeps display pools clear of fixed /reserved-memory ranges
+    on every board.
+  * pieboot uses the board default for an invalid pieboot.dmapool= value.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 19 Dec 2026 21:06:49 +0000
+
 pieboot (0.1.4) blueberry-pie-os; urgency=medium
 
   * pieboot boots Allwinner H700, H616 and H618 boards with up to 1 GB of

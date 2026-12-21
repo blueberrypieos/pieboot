@@ -340,7 +340,7 @@ fdt_translate(const struct fdt_node *bus, uint64_t *addr)
 	while (bus && bus->parent) {
 		struct fdt_prop *ranges = fdt_prop(bus, "ranges");
 		if (!ranges) {
-			return false;           /* not memory mapped (e.g. i2c, cpus) */
+			return !bus->parent->parent && !strcmp(bus->name, "reserved-memory");
 		}
 		if (ranges->len) {
 			unsigned ca = fdt_address_cells(bus);

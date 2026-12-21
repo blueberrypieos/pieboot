@@ -30,4 +30,13 @@ bool place_in_ranges(const struct place_range *ram, unsigned nram, uint64_t low,
 
 unsigned place_hole_count(const struct place_range *ram, unsigned nram, struct place_range extra);
 
+/* The display pool's default size on boards whose root is compatible, and the end of the display's reach. */
+struct display_pool_default {
+	const char *compatible;
+	uint64_t size, reach;
+};
+
+extern const struct display_pool_default display_pool_defaults[];
+extern const unsigned display_pool_ndefaults;
+
 #endif

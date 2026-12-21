@@ -34,6 +34,7 @@ __attribute__((noreturn)) void panic_nokernel(const char *fmt, ...) __attribute_
 
 /* Bump allocator for boot-time data structures (never freed). */
 void *balloc(size_t size);
+size_t balloc_remaining(void);
 
 /* Clean and invalidate the data cache lines of [start, end) to the point of coherency. */
 void dcache_clean_invalidate(uint64_t start, uint64_t end);

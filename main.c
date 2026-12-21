@@ -936,7 +936,11 @@ build_cpus(struct machine *m, struct adt_node *root)
 	printf("pieboot: %u CPU(s), timebase %lu Hz\n", index, m->timebase);
 }
 
-static struct adt_node *
+struct boot_tree {
+	struct adt_node *root, *chosen, *defaults, *memmap;
+};
+
+static struct boot_tree
 build_adt(struct machine *m, uint64_t ramdisk_pa, uint64_t ramdisk_size)
 {
 	struct fdt_node *froot = m->fdt.root;
@@ -1050,13 +1054,6 @@ build_adt(struct machine *m, uint64_t ramdisk_pa, uint64_t ramdisk_size)
 	if (m->fdt.nreserves) {
 		adt_set(chosen, "pieboot,memreserve", m->fdt.reserves, m->fdt.nreserves * sizeof(m->fdt.reserves[0]));
 	}
-	/* The display pool (carve_display_pool), below the kernel, which the IOSurface kext hands out. */
-	if (m->pool_size) {
-		range[0] = m->pool_pa;
-		range[1] = m->pool_size;
-		adt_set(chosen, "pieboot,display-pool", range, sizeof(range));
-	}
-
 	build_cpus(m, root);
 
 	/* /arm-io: every memory-mapped device, reg relative to io_base */
@@ -1106,29 +1103,24 @@ build_adt(struct machine *m, uint64_t ramdisk_pa, uint64_t ramdisk_size)
 	if (m->uart_phandle && m->uart_kernel && uart_working()) {       /* a dead UART would hang the kernel's console */
 		adt_set_u32(defaults, "serial-device", m->uart_phandle);
 	}
-	/* The display pool, which the kernel maps write-combined (carve_display_pool). */
-	if (m->pool_size) {
-		struct pmap_io_range pool = { m->pool_pa, m->pool_size, VM_WIMG_WCOMB, 'DPOL' };
-		adt_set(defaults, "pmap-io-ranges", &pool, sizeof(pool));
-	}
-	return root;
+	return (struct boot_tree){ root, chosen, defaults, memmap };
 }
 
 /* --- main --------------------------------------------------------------------- */
 
 static bool
-parse_u64(const char **pp, uint64_t *out)
+parse_u64_bounded(const char **pp, const char *end, uint64_t *out)
 {
 	const char *p = *pp;
 	unsigned base = 10;
 	uint64_t v = 0;
 	bool any = false;
 
-	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+	if ((!end || end - p >= 2) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
 		base = 16;
 		p += 2;
 	}
-	for (;; p++) {
+	for (; !end || p < end; p++) {
 		unsigned d;
 		if (*p >= '0' && *p <= '9') {
 			d = (unsigned)(*p - '0');
@@ -1137,12 +1129,21 @@ parse_u64(const char **pp, uint64_t *out)
 		} else {
 			break;
 		}
+		if (v > (UINT64_MAX - d) / base) {
+			return false;
+		}
 		v = v * base + d;
 		any = true;
 	}
 	*pp = p;
 	*out = v;
 	return any;
+}
+
+static bool
+parse_u64(const char **pp, uint64_t *out)
+{
+	return parse_u64_bounded(pp, NULL, out);
 }
 
 /*
@@ -1173,6 +1174,12 @@ static bool
 overlaps(uint64_t base, uint64_t size, uint64_t b, uint64_t s)
 {
 	return s && size && base <= b + (s - 1) && b <= base + (size - 1);
+}
+
+static bool
+dynamic_reservation(const struct fdt_node *n)
+{
+	return !fdt_prop(n, "reg") && (fdt_prop(n, "size") || fdt_prop(n, "alloc-ranges"));
 }
 
 /*
@@ -1217,7 +1224,7 @@ ramcons_clear(const struct fdt *fdt, const void *blob, const char *args, size_t 
 				continue;
 			}
 			unsigned count = fdt_reg_count(n);
-			if (!count && fdt_prop(n, "no-map")) {
+			if (!count && fdt_prop(n, "no-map") && !dynamic_reservation(n)) {
 				return false;
 			}
 			for (unsigned i = 0; i < count; i++) {
@@ -1287,40 +1294,105 @@ scan_memhole(struct machine *m, const char *args, size_t len)
 	}
 }
 
+static bool
+dmapool_space(char c)
+{
+	return c == ' ' || c == '\t' || c == '\n';
+}
+
+static bool
+parse_dmapool(const char *p, const char *end, uint64_t *size)
+{
+	uint64_t v;
+	if (!parse_u64_bounded(&p, end, &v)) {
+		return false;
+	}
+	unsigned shift = 0;
+	if (p < end) {
+		switch (*p | 0x20) {
+		case 'k': shift = 10; break;
+		case 'm': shift = 20; break;
+		case 'g': shift = 30; break;
+		}
+		if (shift) {
+			p++;
+		}
+	}
+	if ((p < end && *p && !dmapool_space(*p)) || v > ((UINT64_MAX - (SZ_2M - 1)) >> shift)) {
+		return false;
+	}
+	*size = v << shift;
+	return true;
+}
+
 /*
  * "pieboot.dmapool=SIZE" (bytes, or with K, M or G; 0 for none): the size
  * of the display pool (carve_display_pool). The bundle's boot-args come
- * after the FDT's, so the last one given wins. False if none is given.
+ * after the FDT's, so the last one given wins.
  */
-static bool
-scan_dmapool(const char *args, size_t len, uint64_t *size)
+static uint64_t
+scan_dmapool(const char *args, size_t len, uint64_t size, uint64_t default_size)
 {
 	static const char key[] = "pieboot.dmapool=";
-	bool found = false;
-	for (size_t i = 0; args && i + sizeof(key) - 1 < len && args[i]; i++) {
-		if ((i > 0 && args[i - 1] != ' ') || strncmp(args + i, key, sizeof(key) - 1)) {
+	for (size_t i = 0; args && len - i >= sizeof(key) - 1 && args[i]; i++) {
+		if ((i > 0 && !dmapool_space(args[i - 1])) || strncmp(args + i, key, sizeof(key) - 1)) {
 			continue;
 		}
 		const char *p = args + i + sizeof(key) - 1;
-		uint64_t v;
-		if (!parse_u64(&p, &v)) {
+		if (!parse_dmapool(p, args + len, &size)) {
+			printf("pieboot: invalid pieboot.dmapool, using the board default\n");
+			size = default_size;
+		}
+	}
+	return size;
+}
+
+static bool
+display_pool_compatible(const struct fdt_node *root, const char *compat)
+{
+	if (fdt_is_compatible(root, compat)) {
+		return true;
+	}
+	if (strcmp(compat, "brcm,bcm2712")) {
+		return false;
+	}
+	static const char prefix[] = "brcm,bcm2712-";
+	const struct fdt_prop *p = fdt_prop(root, "compatible");
+	for (size_t off = 0; p && off < p->len;) {
+		const char *s = (const char *)p->val + off;
+		size_t len = strnlen(s, p->len - off);
+		if (len < p->len - off && len >= sizeof(prefix) && !strncmp(s, prefix, sizeof(prefix) - 1)) {
+			return true;
+		}
+		off += len + 1;
+	}
+	return false;
+}
+
+static unsigned
+reserved_ranges(const struct fdt *fdt, struct place_range *out)
+{
+	struct fdt_node *parent = fdt_path(fdt, "/reserved-memory");
+	unsigned count = 0;
+	for (struct fdt_node *n = parent ? parent->child : NULL; n; n = n->sibling) {
+		const char *status = fdt_prop_str(n, "status");
+		if (status && strcmp(status, "okay") && strcmp(status, "ok")) {
 			continue;
 		}
-		switch (*p | 0x20) {
-		case 'k':
-			v <<= 10;
-			break;
-		case 'm':
-			v <<= 20;
-			break;
-		case 'g':
-			v <<= 30;
-			break;
+		unsigned nr = fdt_reg_count(n);
+		if (!out) {
+			count += nr;
+			continue;
 		}
-		*size = v;
-		found = true;
+		for (unsigned i = 0; i < nr; i++) {
+			uint64_t base, size;
+			if (fdt_reg(n, i, &base, &size) && size) {
+				uint64_t end = size > UINT64_MAX - base ? UINT64_MAX : base + size;
+				out[count++] = (struct place_range){ base, end };
+			}
+		}
 	}
-	return found;
+	return count;
 }
 
 /*
@@ -1329,9 +1401,10 @@ scan_dmapool(const char *args, size_t len, uint64_t *size)
  * piedrm's display buffers through it). The BCM2711's display (its HVS
  * and TXP) reaches only the low GB, and xnu has no CMA: within minutes of
  * a boot, wired pages scattered through the low GB leave no free run of a
- * 4K buffer's 33 MB there, and soon none of 1080p's 8 MB. So the pool
- * defaults to 96 MB on the BCM2711 and to none elsewhere (the BCM2712's
- * display reaches 4 GB); pieboot.dmapool=SIZE sets it.
+ * 4K buffer's 33 MB there, and soon none of 1080p's 8 MB. Other boards
+ * fragment the same way over hours. So the pool has a default size on
+ * each board in display_pool_defaults (place.c), with the end of the
+ * display's reach, and none elsewhere; pieboot.dmapool=SIZE sets it.
  *
  * It lies low in the first RAM range, in the lowest gap above this image
  * that holds it on a 2 MB boundary, clear of the /memreserve/ entries and
@@ -1348,14 +1421,8 @@ scan_dmapool(const char *args, size_t len, uint64_t *size)
  * fault) whatever cache mode IOKit asks for, unless pmap-io-ranges says
  * otherwise, and those ranges must lie outside the managed span. So
  * /defaults pmap-io-ranges has the pool, write-combined, and /chosen
- * pieboot,display-pool says where it is. None is carved where the
- * kernel's worst-case start above it lies in the top half of the first RAM
- * range, or outside the display's reach (the low GB).
+ * pieboot,display-pool says where it is.
  */
-#define DISPLAY_POOL_REACH      0x40000000ULL
-#define DISPLAY_POOL_BCM2711    (96ULL << 20)
-#define DISPLAY_POOL_H700_REACH 0x80000000ULL
-#define DISPLAY_POOL_H700       (24ULL << 20)
 
 /* A /memreserve/ entry that lies within the FDT or the initrd: a bootloader reserving what it loaded for the OS. */
 static bool
@@ -1368,18 +1435,28 @@ reserves_loaded(const struct machine *m, uint64_t base, uint64_t end)
 static void
 carve_display_pool(struct machine *m, const char *fdt_args, const struct payload *pl, const struct Boot_Video *video)
 {
-	bool sun = h700(&m->fdt);
-	uint64_t size = fdt_is_compatible(m->fdt.root, "brcm,bcm2711") ? DISPLAY_POOL_BCM2711 :
-	    sun ? DISPLAY_POOL_H700 : 0;
-	uint64_t reach = sun ? DISPLAY_POOL_H700_REACH : DISPLAY_POOL_REACH;
-	scan_dmapool(fdt_args, fdt_args ? strlen(fdt_args) + 1 : 0, &size);
-	scan_dmapool(pl->bootargs, pl->bootargs_size, &size);
+	uint64_t default_size = 0, reach = 1ULL << 30;
+	for (unsigned i = 0; i < display_pool_ndefaults; i++) {
+		if (display_pool_compatible(m->fdt.root, display_pool_defaults[i].compatible)) {
+			default_size = display_pool_defaults[i].size;
+			reach = display_pool_defaults[i].reach;
+			break;
+		}
+	}
+	uint64_t size = scan_dmapool(fdt_args, fdt_args ? strlen(fdt_args) + 1 : 0, default_size, default_size);
+	size = scan_dmapool(pl->bootargs, pl->bootargs_size, size, default_size);
 	if (!size) {
 		return;
 	}
 	size = ALIGN_UP(size, SZ_2M);
 	struct place_range ram = { m->ram[0].base, m->ram[0].end };
-	struct place_range *busy = balloc(sizeof(*busy) * (m->fdt.nreserves + 1));
+	unsigned nrsv = reserved_ranges(&m->fdt, NULL);
+	size_t bytes = sizeof(struct place_range) * (1ULL + m->fdt.nreserves + nrsv);
+	if (bytes + SZ_16K > balloc_remaining()) {
+		printf("pieboot: no display pool: too little boot heap left for the device tree\n");
+		return;
+	}
+	struct place_range *busy = balloc(bytes);
 	unsigned nbusy = 0;
 	for (unsigned i = 0; i < m->fdt.nreserves; i++) {
 		uint64_t base = m->fdt.reserves[i].addr, end = base + m->fdt.reserves[i].size;
@@ -1387,7 +1464,7 @@ carve_display_pool(struct machine *m, const char *fdt_args, const struct payload
 			busy[nbusy++] = (struct place_range){ base, end };
 		}
 	}
-	unsigned nreserves = nbusy;
+	nbusy += reserved_ranges(&m->fdt, busy + nbusy);
 	if (video && video->v_rowBytes && video->v_height) {
 		busy[nbusy++] = (struct place_range){ video->v_baseAddr,
 			video->v_baseAddr + video->v_rowBytes * video->v_height };
@@ -1398,19 +1475,8 @@ carve_display_pool(struct machine *m, const char *fdt_args, const struct payload
 		printf("pieboot: no display pool of %lu MB: no room for it below the kernel\n", size >> 20);
 		return;
 	}
-	/* The lowest the kernel can start above the pool (place_kernel), at worst a block later. */
-	uint64_t floor = MAX(base + size, sun ? ram.base + KERNEL_L2_BLOCK : KERNEL_L2_BLOCK);
-	for (unsigned i = 0; !sun && i < nreserves; i++) {
-		floor = MAX(floor, busy[i].end);
-	}
-	floor += KERNEL_L2_BLOCK;
-	if (floor >= ram.end || ram.end - floor < (ram.end - ram.base) / 2) {
-		printf("pieboot: no display pool of %lu MB: the kernel's worst-case start would be in the top half of the first RAM range\n", size >> 20);
-		return;
-	}
 	m->pool_pa = base;
 	m->pool_size = size;
-	printf("pieboot: display pool 0x%lx-0x%lx (%lu MB)\n", base, base + size, size >> 20);
 }
 
 /*
@@ -1448,8 +1514,9 @@ carve_display_pool(struct machine *m, const char *fdt_args, const struct payload
  *   first RAM range so that the VM never has it.
  */
 static uint64_t
-place_kernel(const struct machine *m, const struct Boot_Video *video, uint64_t virt_base, uint64_t size)
+place_kernel(struct machine *m, const struct Boot_Video *video, uint64_t virt_base, uint64_t size)
 {
+	bool sun = h700(&m->fdt);
 	struct place_range ram = { m->ram[0].base, m->ram[0].end };
 	struct place_range fdt = { m->fdt.pa, m->fdt.pa + m->fdt.size };
 	struct place_range initrd = { m->initrd_start, m->initrd_end };
@@ -1459,17 +1526,14 @@ place_kernel(const struct machine *m, const struct Boot_Video *video, uint64_t v
 
 	printf("pieboot: pieboot 0x%lx-0x%lx, FDT 0x%lx-0x%lx, initrd 0x%lx-0x%lx\n",
 	    (uint64_t)(uintptr_t)__image_start, low, fdt.base, fdt.end, initrd.base, initrd.end);
-	low = MAX(low, h700(&m->fdt) ? ram.base + KERNEL_L2_BLOCK : KERNEL_L2_BLOCK);
-	if (m->pool_size) {
-		low = MAX(low, m->pool_pa + m->pool_size);
-	}
+	low = MAX(low, sun ? ram.base + KERNEL_L2_BLOCK : KERNEL_L2_BLOCK);
 	for (unsigned i = 0; i < m->fdt.nreserves; i++) {
 		uint64_t base = m->fdt.reserves[i].addr, end = base + m->fdt.reserves[i].size;
 		printf("pieboot: /memreserve/ 0x%lx-0x%lx\n", base, end);
 		if (end <= ram.base || base >= ram.end || reserves_loaded(m, base, end)) {
 			continue;
 		}
-		if (!h700(&m->fdt)) {
+		if (!sun) {
 			low = MAX(low, end);
 		}
 	}
@@ -1483,18 +1547,31 @@ place_kernel(const struct machine *m, const struct Boot_Video *video, uint64_t v
 	 * The kernel's bootstrap page tables (start.s) map it with L2 blocks:
 	 * physBase is congruent to virtBase modulo the block.
 	 */
-	uint64_t phys_base;
-	if (h700(&m->fdt)) {
-		if (!place_in_ranges(m->ram, m->nram, low, KERNEL_L2_BLOCK,
-		    virt_base & (KERNEL_L2_BLOCK - 1), size, m->ram_size / 32, busy, nbusy, &phys_base)) {
+	uint64_t phys_base, offset = virt_base & (KERNEL_L2_BLOCK - 1);
+	uint64_t guard = sun ? m->ram_size / 32 : 0;
+	unsigned nram = sun ? m->nram : 1;
+	if (!place_in_ranges(m->ram, nram, low, KERNEL_L2_BLOCK, offset, size, guard, busy, nbusy, &phys_base)) {
+		if (sun) {
 			panic("H700: no RAM range fits the kernel and bootstrap guard");
 		}
-		return phys_base;
-	}
-	if (!place_lowest(ram, low, KERNEL_L2_BLOCK, virt_base & (KERNEL_L2_BLOCK - 1), size, busy, nbusy,
-	    &phys_base)) {
 		panic("not enough memory for the kernel image (%lu MB in 0x%lx-0x%lx above 0x%lx)",
 		    size >> 20, ram.base, ram.end, low);
+	}
+	if (m->pool_size) {
+		uint64_t end = m->pool_pa + m->pool_size, pooled_base;
+		if (!place_in_ranges(m->ram, nram, MAX(low, end), KERNEL_L2_BLOCK, offset, size, guard, busy, nbusy,
+		    &pooled_base)) {
+			printf("pieboot: dropping display pool to fit the kernel, device tree and RAM disk\n");
+		} else if (pooled_base >= ram.base + (ram.end - ram.base) / 2) {
+			printf("pieboot: dropping display pool: kernel would start outside the lower half of the first RAM range\n");
+		} else if (pooled_base - phys_base > ALIGN_UP(m->pool_size, KERNEL_L2_BLOCK)) {
+			printf("pieboot: dropping display pool: a %lu MB pool would raise the kernel base by %lu MB\n",
+			    m->pool_size >> 20, (pooled_base - phys_base) >> 20);
+		} else {
+			printf("pieboot: display pool 0x%lx-0x%lx (%lu MB)\n", m->pool_pa, end, m->pool_size >> 20);
+			return pooled_base;
+		}
+		m->pool_pa = m->pool_size = 0;
 	}
 	return phys_base;
 }
@@ -1610,7 +1687,7 @@ h700_take_reserved(const struct machine *m, struct place_range *ram, unsigned *n
 			continue;
 		}
 		unsigned count = fdt_reg_count(n);
-		if (!count && fdt_prop(n, "no-map")) {
+		if (!count && fdt_prop(n, "no-map") && !dynamic_reservation(n)) {
 			return h700_fail(strict, "H700: no-map reservation has no reg");
 		}
 		for (unsigned i = 0; i < count; i++) {
@@ -1746,11 +1823,7 @@ rk_display(struct machine *m, const char *fdt_args, size_t fdt_args_size, bool v
 	if (top->end - top->base > 2 * PANIC_REGION_SIZE) {
 		end = ALIGN_DOWN(top->end - PANIC_REGION_SIZE, SZ_16K);
 	}
-	struct fdt_node *rsv = fdt_path(&m->fdt, "/reserved-memory");
-	unsigned nrsv = 0;
-	for (struct fdt_node *c = rsv ? rsv->child : NULL; c; c = c->sibling) {
-		nrsv += fdt_reg_count(c);
-	}
+	unsigned nrsv = reserved_ranges(&m->fdt, NULL);
 	struct place_range *busy = balloc(sizeof(*busy) * (4 + m->fdt.nreserves + nrsv));
 	unsigned nbusy = 0;
 	busy[nbusy++] = (struct place_range){ 0, top->base };
@@ -1761,15 +1834,7 @@ rk_display(struct machine *m, const char *fdt_args, size_t fdt_args_size, bool v
 		busy[nbusy++] = (struct place_range){ m->fdt.reserves[i].addr,
 			m->fdt.reserves[i].addr + m->fdt.reserves[i].size };
 	}
-	for (struct fdt_node *c = rsv ? rsv->child : NULL; c; c = c->sibling) {
-		const char *status = fdt_prop_str(c, "status");
-		for (unsigned i = 0; i < fdt_reg_count(c) && (!status || !strcmp(status, "okay") || !strcmp(status, "ok")); i++) {
-			uint64_t base, size;
-			if (fdt_reg(c, i, &base, &size)) {
-				busy[nbusy++] = (struct place_range){ base, base + size };
-			}
-		}
-	}
+	nbusy += reserved_ranges(&m->fdt, busy + nbusy);
 	bool v = verbose || bootflag(bundle_args, bundle_args_size, "-v");
 	if (hdmi && rk_hdmi(&m->fdt, opts[0] ? opts : NULL, v, end, busy, nbusy, fb, fb_size)) {
 		if (panel) {
@@ -1942,7 +2007,6 @@ pieboot_main(void *fdt_blob)
 			printf("pieboot: pieboot.ramcons overlaps RAM; no RAM console\n");
 		}
 	}
-	carve_display_pool(&m, fdt_bootargs, &pl, have_video ? &video : NULL);
 	/*
 	 * The panic region: the top of the last RAM range, above the memory the
 	 * kernel manages, so that a panic log survives a warm reset.
@@ -2007,8 +2071,8 @@ pieboot_main(void *fdt_blob)
 	if (fallback == FALLBACK_H700_WDT_ARMED) {
 		fallback_renew();
 	}
-	struct adt_node *adt = build_adt(&m, 0, pl.ramdisk_size);
-	uint64_t dt_size = adt_size(adt);
+	struct boot_tree tree = build_adt(&m, 0, pl.ramdisk_size);
+	uint64_t dt_size = adt_size(tree.root);
 	uint64_t dt_off = ALIGN_UP(k.vend - virt_base, SZ_16K);
 	uint64_t ramdisk_off = ALIGN_UP(dt_off + dt_size + SZ_16K, SZ_16K);
 	/* memdev counts whole pages (and rounds down): pad with zeroes. */
@@ -2016,6 +2080,7 @@ pieboot_main(void *fdt_blob)
 	uint64_t ba_off = ALIGN_UP(ramdisk_off + ramdisk_len, SZ_16K);
 	uint64_t top_off = ALIGN_UP(ba_off + sizeof(struct boot_args), SZ_16K);
 
+	carve_display_pool(&m, fdt_bootargs, &pl, have_video ? &video : NULL);
 	uint64_t phys_base = place_kernel(&m, have_video ? &video : NULL, virt_base, top_off);
 	uint64_t dt_pa = phys_base + dt_off;
 	uint64_t ramdisk_pa = phys_base + ramdisk_off;
@@ -2030,28 +2095,22 @@ pieboot_main(void *fdt_blob)
 	dcache_clean_invalidate(phys_base, top);
 	macho_load(&k, virt_base, phys_base);
 
-	if (pl.ramdisk_size) {
-		struct adt_node *chosen_node = NULL;
-		for (struct adt_node *c = adt->child; c; c = c->sibling) {
-			struct adt_prop *n = adt_get(c, "name");
-			if (n && !strcmp(n->val, "chosen")) {
-				chosen_node = c;
-			}
-		}
-		for (struct adt_node *c = chosen_node ? chosen_node->child : NULL; c; c = c->sibling) {
-			struct adt_prop *n = adt_get(c, "name");
-			if (n && !strcmp(n->val, "memory-map")) {
-				uint64_t range[2] = { ramdisk_pa, ramdisk_len };
-				adt_set(c, "RAMDisk", range, sizeof(range));
-			}
-		}
-		dt_size = adt_size(adt);
+	if (m.pool_size) {
+		uint64_t range[2] = { m.pool_pa, m.pool_size };
+		struct pmap_io_range pool = { m.pool_pa, m.pool_size, VM_WIMG_WCOMB, 'DPOL' };
+		adt_set(tree.chosen, "pieboot,display-pool", range, sizeof(range));
+		adt_set(tree.defaults, "pmap-io-ranges", &pool, sizeof(pool));
 	}
+	if (pl.ramdisk_size) {
+		uint64_t range[2] = { ramdisk_pa, ramdisk_len };
+		adt_set(tree.memmap, "RAMDisk", range, sizeof(range));
+	}
+	dt_size = adt_size(tree.root);
 	if (dt_off + dt_size > ramdisk_off) {
 		panic("the device tree outgrew its room (%lu bytes)", dt_size);
 	}
 
-	adt_serialize(adt, (uint8_t *)(uintptr_t)dt_pa);
+	adt_serialize(tree.root, (uint8_t *)(uintptr_t)dt_pa);
 	if (pl.ramdisk_size) {
 		memmove((void *)(uintptr_t)ramdisk_pa, pl.ramdisk, pl.ramdisk_size);
 		memset((void *)(uintptr_t)(ramdisk_pa + pl.ramdisk_size), 0, ramdisk_len - pl.ramdisk_size);
