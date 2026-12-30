@@ -41,6 +41,7 @@ void pieboot_spin_entry(void);
 
 struct psci_cpu psci_cpus[PSCI_MAX_CPUS];
 static uint64_t pm_base;
+static char conduit;                    /* of the firmware's own PSCI: h for hvc, s for smc, 0: none */
 
 struct el2_frame {
 	uint64_t x[19];         /* x0-x18 */
@@ -149,12 +150,26 @@ pieboot_el2_unexpected(uint64_t esr, uint64_t elr, uint64_t far)
 	printf("pieboot: unexpected exception at EL2, ESR 0x%lx ELR 0x%lx FAR 0x%lx\n", esr, elr, far);
 }
 
+void
+psci_restart(void)
+{
+	register uint64_t x0 __asm__("x0") = PSCI_SYSTEM_RESET;
+	if (conduit == 'h') {
+		__asm__ volatile ("hvc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+	} else if (conduit == 's') {
+		__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+	}
+}
+
 bool
 psci_setup(const struct fdt *fdt, unsigned current_el)
 {
-	if (fdt_find_compatible(fdt->root, "arm,psci-1.0") ||
-	    fdt_find_compatible(fdt->root, "arm,psci-0.2") ||
-	    fdt_find_compatible(fdt->root, "arm,psci")) {
+	struct fdt_node *own;
+	if ((own = fdt_find_compatible(fdt->root, "arm,psci-1.0")) ||
+	    (own = fdt_find_compatible(fdt->root, "arm,psci-0.2")) ||
+	    (own = fdt_find_compatible(fdt->root, "arm,psci"))) {
+		const char *method = fdt_prop_str(own, "method");
+		conduit = method ? method[0] : 0;
 		return false;           /* the firmware's own PSCI */
 	}
 	if (current_el != 2) {

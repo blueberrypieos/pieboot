@@ -6,25 +6,41 @@ Files-Excluded: *
 Files-Included:
  LICENSE
  Makefile
+ acpi.c
+ acpi.h
  adt.c
  adt.h
  boot_args.h
+ bundle.c
+ bundle.h
+ cache.c
+ cache.h
+ crc32.c
+ crc32.h
+ devpath.c
+ devpath.h
  dsipanel.c
  dsipanel.h
  dwhdmi.c
  dwhdmi.h
+ efi.c
+ efi.h
  fallback.c
  fallback.h
  fbcon.c
  fbcon.h
  fdt.c
  fdt.h
+ fdtedit.c
+ fdtedit.h
  font.c
  led.c
  led.h
  lib.c
  lib.h
  link.ld
+ lz4.c
+ lz4.h
  macho.c
  macho.h
  main.c
@@ -43,6 +59,8 @@ Files-Included:
  rkdisplay.h
  rkdsi.c
  rkdsi.h
+ smbios.c
+ smbios.h
  start.S
  sundisplay.c
  sundisplay.h

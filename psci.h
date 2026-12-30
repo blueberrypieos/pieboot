@@ -33,6 +33,9 @@ extern struct psci_cpu psci_cpus[PSCI_MAX_CPUS];
  * the CPUs use spin tables. Returns true if the kernel should use it.
  */
 bool psci_setup(const struct fdt *fdt, unsigned current_el);
+
+/* Restart the machine by the firmware's PSCI. Comes back if it has none, or before psci_setup(). */
+void psci_restart(void);
 #endif
 
 #endif

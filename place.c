@@ -124,6 +124,19 @@ place_hole_count(const struct place_range *ram, unsigned nram, struct place_rang
 	return holes;
 }
 
+uint64_t
+place_firmware_end(struct place_range ram, const struct place_range *nomap, unsigned n)
+{
+	uint64_t end = ram.base, half = ram.base + (ram.end - ram.base) / 2;
+	for (unsigned i = 0; i < n; i++) {
+		if (nomap[i].base >= ram.base && nomap[i].base < half && nomap[i].end > end) {
+			end = nomap[i].end < ram.end ? nomap[i].end : ram.end;
+		}
+	}
+	end = (end + 0x3fff) & ~0x3fffULL;
+	return end < ram.end ? end : ram.end;
+}
+
 #define MIB(n) ((uint64_t)(n) << 20)
 #define GIB(n) ((uint64_t)(n) << 30)
 

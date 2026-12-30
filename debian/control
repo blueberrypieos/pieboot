@@ -12,7 +12,13 @@ Rules-Requires-Root: no
 Package: pieboot
 Architecture: darwin-arm64
 Priority: required
-Description: boot shim that starts xnu from arm64 Linux-style boot firmware
+Depends: base-files (>= 11)
+Breaks: rpi-firmware (<< 1.20260521+git20260601.12eeaa1+ds1-6)
+Replaces: rpi-firmware (<< 1.20260521+git20260601.12eeaa1+ds1-6)
+Description: boot shim that starts xnu from Linux-style boot firmware or UEFI
  pieboot.bin is installed in /usr/lib/blueberry-pie-os/boot. It is loaded as
- a Linux arm64 kernel, converts the firmware's device tree and starts xnu
- from the initrd.
+ a Linux arm64 kernel or started as a UEFI program, converts the firmware's
+ device tree or ACPI tables, and starts xnu from the initrd.
+ .
+ blueberry-pie-os-update-boot copies the boot files of every package to the
+ boot partition.

@@ -124,6 +124,46 @@ parse_cases(void)
 	ok = dsi_panel_parse(&p, &panel, &why);
 	report("flags may be absent", ok && !panel.mode.hsync_low && !panel.mode.vsync_low, ok ? NULL : why);
 
+	p = good();
+	p.id.val = NULL;
+	ok = dsi_panel_parse(&p, &panel, &why);
+	report("no pie,id: a panel for any ID", ok && panel.id_len == 0, ok ? NULL : why);
+	report("defaults: no lane rate, no delays, sleep out and display on by pieboot",
+	    ok && panel.lane_kbps == 0 && !panel.delays && !panel.complete, NULL);
+	report("defaults: the reset, init and enable waits", ok && panel.reset_ms == DSI_RESET_MS &&
+	    panel.init_ms == DSI_INIT_MS && panel.enable_ms == DSI_ENABLE_MS, NULL);
+
+	uint8_t ms160[4], ms200[4], ms0[4], ms1000[4];
+	put32(ms160, 160);
+	put32(ms200, 200);
+	put32(ms0, 0);
+	put32(ms1000, 1000);
+	p = good();
+	p.reset_ms = PROP(ms160);
+	p.init_ms = PROP(ms200);
+	p.enable_ms = PROP(ms200);
+	ok = dsi_panel_parse(&p, &panel, &why);
+	report("the reset, init and enable waits", ok && panel.reset_ms == 160 && panel.init_ms == 200 &&
+	    panel.enable_ms == 200, ok ? NULL : why);
+	p = good();
+	p.reset_ms = PROP(ms0);
+	p.init_ms = PROP(ms1000);
+	p.enable_ms = PROP(ms0);
+	ok = dsi_panel_parse(&p, &panel, &why);
+	report("waits of 0 and 1000 ms", ok && panel.reset_ms == 0 && panel.init_ms == 1000 && panel.enable_ms == 0,
+	    ok ? NULL : why);
+
+	uint8_t kbps[4];
+	put32(kbps, 426000);
+	static const uint8_t delays[] = { 0, 0, 250, 0, 0, 0, 32 };
+	p = good();
+	p.dsi_lane_kbps = PROP(kbps);
+	p.init_delays = PROP(delays);
+	p.init_complete = (struct dsi_prop){ delays, 0 };
+	ok = dsi_panel_parse(&p, &panel, &why);
+	report("lane rate, delays and a complete list", ok && panel.lane_kbps == 426000 && panel.delays == delays &&
+	    panel.delays[2] == 250 && panel.complete, ok ? NULL : why);
+
 	static const char pulses[] = "video\0sync-pulse\0lp-commands";
 	p = good();
 	p.dsi_flags = PROP(pulses);
@@ -145,11 +185,60 @@ refuse_cases(void)
 	static const uint8_t long0[] = { 0x39, 0 }, lone[] = { 0x05 };
 
 	p = good();
-	p.id.val = NULL;
-	refuse("no pie,id", p);
+	p.id = (struct dsi_prop){ id, 0 };
+	refuse("an empty pie,id", p);
 	p = good();
 	p.id = PROP(id4);
 	refuse("a 4-byte pie,id", p);
+	uint8_t kbps0[4], kbps5[5] = { 0 };
+	put32(kbps0, 0);
+	p = good();
+	p.dsi_lane_kbps = PROP(kbps0);
+	refuse("a lane rate of 0", p);
+	p = good();
+	p.dsi_lane_kbps = PROP(kbps5);
+	refuse("a lane rate of 5 bytes", p);
+	static const uint8_t six[6] = { 0 }, eight[8] = { 0 };
+	p = good();
+	p.init_delays = PROP(six);
+	refuse("fewer delays than packets", p);
+	p = good();
+	p.init_delays = PROP(eight);
+	refuse("more delays than packets", p);
+	static const uint8_t cell0[4] = { 0 }, byte1[1] = { 1 };
+	static const char yes[] = "yes";
+	const struct {
+		const char *name;
+		struct dsi_prop value;
+	} complete[] = {
+		{ "pie,init-complete with a cell", PROP(cell0) },
+		{ "pie,init-complete with a string", PROP(yes) },
+		{ "pie,init-complete with a byte", PROP(byte1) },
+	};
+	for (unsigned i = 0; i < sizeof(complete) / sizeof(complete[0]); i++) {
+		struct dsi_panel panel;
+		const char *why = NULL;
+		p = good();
+		p.init_complete = complete[i].value;
+		bool ok = dsi_panel_parse(&p, &panel, &why);
+		report(complete[i].name, !ok && why && strstr(why, "pie,init-complete"), ok ? "parsed" : why);
+	}
+	uint8_t ms1001[4], ms5[5] = { 0 };
+	put32(ms1001, 1001);
+	const char *waits[] = { "pie,reset-ms", "pie,init-ms", "pie,enable-ms" };
+	for (unsigned i = 0; i < 3; i++) {
+		for (unsigned bad = 0; bad < 2; bad++) {
+			struct dsi_panel panel;
+			const char *why = NULL;
+			char name[64];
+			p = good();
+			struct dsi_prop *w = i == 0 ? &p.reset_ms : i == 1 ? &p.init_ms : &p.enable_ms;
+			*w = bad ? PROP(ms5) : PROP(ms1001);
+			snprintf(name, sizeof(name), "%s %s", waits[i], bad ? "of 5 bytes" : "of 1001 ms");
+			bool ok = dsi_panel_parse(&p, &panel, &why);
+			report(name, !ok && why && strstr(why, waits[i]), ok ? "parsed" : why);
+		}
+	}
 	p = good();
 	p.id = PROP(id5);
 	refuse("a 5-byte pie,id", p);

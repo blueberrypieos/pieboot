@@ -32,6 +32,9 @@ __attribute__((noreturn)) void panic(const char *fmt, ...) __attribute__((format
 /* A fatal error for a missing or unusable kernel, bundle or RAM disk. */
 __attribute__((noreturn)) void panic_nokernel(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/* This start is a trial (efi.c): after a fatal error the machine restarts, if the firmware has PSCI. */
+extern bool trial_start;
+
 /* Bump allocator for boot-time data structures (never freed). */
 void *balloc(size_t size);
 size_t balloc_remaining(void);

@@ -1,0 +1,390 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+#
+# usage: blueberry-pie-os-update-boot [--from DIR]
+#
+# Copies the boot files from DIR, /usr/lib/blueberry-pie-os/boot by
+# default, to the boot partition. Without a boot partition it does
+# nothing, and exits 0, unless --from is given. DIR must hold no symbolic
+# links: one fails the run, before anything is copied or removed.
+#
+# It lists what it installed in the boot partition's pie-installed.txt.
+# That is each file of DIR that the boot partition holds as DIR does. A
+# listed file that has left DIR is removed, if the boot partition still
+# holds it as listed. Then its directories are removed if they are empty.
+# cmdline.txt, usercfg.txt and xnu.bundle.old are never listed. Nor is a
+# name with a part that does not start with a letter or digit, holds
+# other characters than letters, digits, ".", "_", "+" and "-", or ends
+# in ".". Files with such names are copied, but never removed.
+#
+# The files the board boots from stay. On any board they are pieboot.bin,
+# xnu.bundle and config.txt. A Raspberry Pi also boots from bootcode.bin,
+# start*.elf, fixup*.dat and the top-level device trees. Another board
+# also boots from boot.scr and the device trees one directory down,
+# outside overlays. A file that cannot be removed stays listed.
+#
+# EFI/BOOT/BOOTAA64.EFI, which UEFI firmware starts, is a copy of
+# pieboot.bin. update-boot makes and replaces it, and never lists or removes
+# it. Another loader there stays, with a message, and so does one that DIR
+# has itself.
+#
+# The files are copied beside the old ones first, as NAME.new. Then they
+# replace them one at a time: the loaders first, which start older kernels
+# too, config.txt last. So xnu.bundle and the files that start it are there
+# at every moment. The old kernel stays as xnu.bundle.old, a copy. Without
+# room for one more, xnu.bundle.old is removed, and the new kernel takes the
+# place of the old one. Only a loader started by UEFI takes xnu.bundle.old,
+# so xnu.bundle is never renamed away.
+#
+# xnu.bundle.old is given up only for an xnu.bundle that pie-installed.txt
+# lists with its checksum. If xnu.bundle is missing, xnu.bundle.old takes its
+# place first. If it is another than listed, by hand or by damage,
+# xnu.bundle.old stays, or takes its place when there is no room for both.
+#
+# When the new files do not fit, nothing is changed, and the run fails. When
+# only a first EFI/BOOT/BOOTAA64.EFI does not fit, or a newer one without a
+# new kernel, it is left out with a message.
+#
+# Nothing is removed when DIR has no pieboot.bin or xnu.bundle. Nor is the
+# list changed then. A copy that fails removes nothing, so the files it
+# would remove stay until a later run. A failure to list DIR fails the
+# run. DIR must not change while update-boot runs.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+LC_ALL=C
+export LC_ALL
+SRC=/usr/lib/blueberry-pie-os/boot
+me=blueberry-pie-os-update-boot
+nl='
+'
+
+strict=
+skip() {
+	echo "$me: $*; boot files not updated" >&2
+	[ -z "$strict" ] || exit 1
+	exit 0
+}
+die() {
+	echo "$me: $*" >&2
+	exit 1
+}
+case "${1:-}" in
+--from) SRC=${2:?"usage: $me [--from DIR]"}; strict=1 ;;
+"") ;;
+*) echo "usage: $me [--from DIR]" >&2; exit 2 ;;
+esac
+boot=$(/usr/libexec/pie-boot-partition) || skip "no boot partition found"
+if [ ! -b "$boot" ] && [ ! -c "$boot" ]; then
+	skip "no boot partition $boot"
+fi
+case "$(fstyp "$boot" 2>/dev/null)" in
+msdos) ;;
+*) skip "$boot is not a FAT volume" ;;
+esac
+
+mnt=$(mount | sed -n "s|^$boot on \(.*\) (.*)\$|\1|p" | head -n 1)
+if [ -z "$mnt" ]; then
+	mnt=$(mktemp -d /tmp/pie-boot.XXXXXX)
+	trap 'umount "$mnt" && rmdir "$mnt"' EXIT
+	fsck_msdos -p "$boot" || fsck_msdos -y "$boot"
+	mount_msdos "$boot" "$mnt"
+fi
+
+lower() {
+	printf '%s' "$1" | tr A-Z a-z
+}
+
+name_ok() {
+	case $1 in ''|/*|*/|*//*) return 1 ;; esac
+	r=$1
+	while :; do
+		c=${r%%/*}
+		case $c in [!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*|*.) return 1 ;; esac
+		[ "$c" != "$r" ] || return 0
+		r=${r#*/}
+	done
+}
+
+sum() {
+	s=$(sha256sum < "$1") || return 1
+	echo "${s%% *}"
+}
+
+same() {
+	[ -f "$2" ] && a=$(sum "$1") && b=$(sum "$2") && [ -n "$a" ] && [ "$a" = "$b" ]
+}
+
+unlisted() {
+	case $(lower "$1") in
+	cmdline.txt|usercfg.txt|xnu.bundle.old|pie-installed.txt|pie-installed.new) return 0 ;;
+	esac
+	return 1
+}
+
+record_ok() {
+	[ -f "$1" ] && [ -z "$(tail -c 1 "$1")" ] || return 1
+	tr -d '\000' < "$1" | cmp -s - "$1" || return 1
+	seen=$nl
+	while IFS= read -r line; do
+		h=${line%%  *}
+		f=${line#*  }
+		[ ${#h} = 64 ] && [ "$h  $f" = "$line" ] || return 1
+		case $h in *[!0-9a-f]*) return 1 ;; esac
+		name_ok "$f" && ! unlisted "$f" || return 1
+		l=$(lower "$f")
+		case $seen in *"$nl$l$nl"*) return 1 ;; esac
+		seen="$seen$l$nl"
+	done < "$1"
+}
+
+boots() {
+	l=$(lower "$1")
+	case $l in pieboot.bin|xnu.bundle|config.txt|efi/boot/bootaa64.efi) return 0 ;; esac
+	if [ -n "$pi" ]; then
+		case $l in
+		*/*) return 1 ;;
+		bootcode.bin|start*.elf|fixup*.dat|*.dtb) return 0 ;;
+		esac
+		return 1
+	fi
+	case $l in
+	boot.scr) return 0 ;;
+	overlays/*|*/*/*) return 1 ;;
+	*/*.dtb) return 0 ;;
+	esac
+	return 1
+}
+
+parents() {
+	for f in $1; do
+		while :; do
+			case $f in */*) f=${f%/*}; echo "$f" ;; *) break ;; esac
+		done
+	done | sort -ru
+}
+
+# A loader of ours, whatever its version, or the partition's own pieboot.bin.
+ours() {
+	LC_ALL=C grep -aqF PIEBOOT-UEFI-LOADER "$1" || same "$mnt/pieboot.bin" "$1"
+}
+
+# The KB that files take, with their last clusters.
+kb() {
+	total=0
+	for f in "$@"; do
+		bytes=$(wc -c < "$f") || return 1
+		total=$((total + bytes / 1024 + 33))
+	done
+	echo "$total"
+}
+
+# Whether the kernel is the one that the last run installed.
+listed_kernel() {
+	record_ok "$mnt/pie-installed.txt" || return 1
+	want=$(awk '$2 == "xnu.bundle" { print $1 }' "$mnt/pie-installed.txt")
+	[ -n "$want" ] && [ -s "$mnt/xnu.bundle" ] && [ "$(sum "$mnt/xnu.bundle")" = "$want" ]
+}
+
+free_kb() {
+	df -k "$mnt" | awk 'NR == 2 { print $4 }'
+}
+
+removals() {
+	rec=$mnt/pie-installed.txt
+	links=$(find . -type l) || die "cannot list $SRC; nothing removed"
+	[ -z "$links" ] || die "$SRC holds a link, ${links%%$nl*}; nothing removed"
+	if [ ! -f pieboot.bin ] || [ ! -f xnu.bundle ]; then
+		echo "$me: $SRC has no pieboot.bin or xnu.bundle; nothing removed" >&2
+		return 0
+	fi
+	case $(sysctl -n hw.target 2>/dev/null) in
+	raspberrypi,*|"") pi=1 ;;
+	*) pi= ;;
+	esac
+	all=$(find . -type f) || die "cannot list $SRC; nothing removed"
+	all=$(printf '%s\n' "$all" | sed 's|^\./||')
+	srcl=$nl$(printf '%s\n' "$all" | tr A-Z a-z)$nl
+	keep= gone= old=
+	if record_ok "$rec"; then
+		old=1
+		while IFS= read -r line; do
+			h=${line%%  *}
+			f=${line#*  }
+			case $srcl in *"$nl$(lower "$f")$nl"*) continue ;; esac
+			if boots "$f"; then
+				echo "$me: $f kept: the board boots from it" >&2
+			elif [ ! -f "$mnt/$f" ]; then
+				gone="$gone$nl$f"
+			elif [ "$(sum "$mnt/$f")" != "$h" ]; then
+				echo "$me: $f kept: it differs from what update-boot installed" >&2
+			elif rm -f "$mnt/$f"; then
+				echo "$me: $f removed"
+				gone="$gone$nl$f"
+			else
+				echo "$me: cannot remove $f; the next run tries again" >&2
+				keep="$keep$line$nl"
+			fi
+		done < "$rec"
+	elif [ -e "$rec" ]; then
+		echo "$me: pie-installed.txt is damaged; nothing removed" >&2
+	fi
+	set -f
+	for d in $(parents "$gone"); do
+		rmdir "$mnt/$d" 2> /dev/null || :
+	done
+	new=$(
+		IFS=$nl
+		seen=$nl
+		for f in $all; do
+			name_ok "$f" && ! unlisted "$f" || continue
+			l=$(lower "$f")
+			case $seen in *"$nl$l$nl"*) continue ;; esac
+			h=$(sum "./$f") || exit 1
+			[ -f "$mnt/$f" ] && g=$(sum "$mnt/$f") && [ "$g" = "$h" ] || continue
+			seen="$seen$l$nl"
+			printf '%s  %s\n' "$h" "$f"
+		done
+		printf '%s' "$keep"
+	) || die "cannot read $SRC; pie-installed.txt not written"
+	set +f
+	new=$(printf '%s\n' "$new" | sed '/^$/d' | sort -k 2)
+	if [ -n "$old" ] && [ "$new" = "$(cat "$rec")" ]; then
+		[ ! -e "$mnt/pie-installed.new" ] || rm -f "$mnt/pie-installed.new" || :
+		return 0
+	fi
+	sync
+	if [ ! -d "$rec" ] && { [ -z "$new" ] || printf '%s\n' "$new"; } > "$mnt/pie-installed.new" &&
+		sync && mv -f "$mnt/pie-installed.new" "$rec"; then
+		sync
+	else
+		rm -f "$mnt/pie-installed.new" || :
+		echo "$me: cannot write pie-installed.txt; the next run tries again" >&2
+	fi
+}
+
+cd "$SRC"
+links=$(find . -type l) || die "cannot list $SRC; boot files not updated"
+[ -z "$links" ] || die "$SRC holds a link, ${links%%$nl*}; boot files not updated"
+list=$(find . -type f ! -name config.txt) || die "cannot list $SRC; boot files not updated"
+[ ! -f config.txt ] || list="$list${nl}./config.txt"
+changed=$(printf '%s\n' "$list" | sed -e '/^$/d' -e 's|^\./||' |
+while read -r f; do
+	[ "$f" = cmdline.txt ] && continue
+	[ "$f" = usercfg.txt ] && [ -f "$mnt/$f" ] && continue
+	case $(lower "$f") in
+	pie-installed.txt|pie-installed.new|pie-installed.txt/*|pie-installed.new/*)
+		echo "$me: $f not copied: the boot partition keeps that name" >&2
+		continue
+		;;
+	esac
+	if same "./$f" "$mnt/$f"; then
+		continue
+	fi
+	echo "$f"
+done)
+efi=EFI/BOOT/BOOTAA64.EFI
+if [ ! -f ./pieboot.bin ] || [ -f "./$efi" ] || same ./pieboot.bin "$mnt/$efi"; then
+	efi=
+elif [ -s "$mnt/$efi" ] && ! ours "$mnt/$efi"; then
+	echo "$me: $efi is another loader; it stays" >&2
+	efi=
+fi
+if [ -z "$changed$efi" ]; then
+	removals
+	exit 0
+fi
+
+# What an interrupted run left.
+rm -f "$mnt/EFI/BOOT/BOOTAA64.EFI.new" "$mnt/xnu.bundle.old.new"
+printf '%s\n' "$list" | sed -e '/^$/d' -e 's|^\./||' | while read -r f; do
+	[ ! -f "$mnt/$f.new" ] || rm -f "$mnt/$f.new"
+done
+
+# The room, and what becomes of the old kernel.
+need=0 efi_need=0 keep_old= new_kernel= state="the boot files are unchanged"
+[ -z "$changed" ] || need=$(IFS=$nl; set -f; kb $changed)
+[ -z "$efi" ] || efi_need=$(kb ./pieboot.bin)
+case "$nl$changed$nl" in *"${nl}xnu.bundle$nl"*) new_kernel=1 ;; esac
+kernel=$mnt/xnu.bundle
+if [ -n "$new_kernel" ] && [ ! -s "$kernel" ] && [ -s "$kernel.old" ]; then
+	mv -f "$kernel.old" "$kernel"
+	sync
+	state="the other boot files are unchanged"
+	echo "$me: xnu.bundle was missing; xnu.bundle.old took its place" >&2
+fi
+free=$(free_kb)
+all=$((need + efi_need))
+# What has to fit: the UEFI copy too, if one is there that might not start the new kernel.
+least=$need
+[ -z "$efi" ] || [ -z "$new_kernel" ] || [ ! -s "$mnt/$efi" ] || least=$all
+if [ -n "$new_kernel" ] && [ -s "$kernel" ]; then
+	current=$(kb "$kernel") old=0
+	[ ! -f "$kernel.old" ] || old=$(kb "$kernel.old")
+	if [ "$old" = 0 ] || listed_kernel; then
+		if [ "$free" -lt $((all + current)) ] && [ "$old" != 0 ] &&
+			{ [ $((free + old)) -ge $((all + current)) ] ||
+				{ [ "$free" -lt "$least" ] && [ $((free + old)) -ge "$least" ]; }; }; then
+			rm -f "$kernel.old"
+			sync
+			free=$(free_kb)
+		fi
+		[ "$free" -lt $((all + current)) ] || keep_old=1
+	else
+		echo "$me: xnu.bundle is not the one in pie-installed.txt; xnu.bundle.old is kept" >&2
+		[ "$free" -ge "$least" ] || state="$state. Remove xnu.bundle.old if xnu.bundle is good"
+	fi
+fi
+if [ -n "$efi" ] && [ "$free" -lt "$all" ] && [ "$free" -ge "$least" ]; then
+	echo "$me: no room for $efi; it is left as it is, and only UEFI machines need it" >&2
+	efi= all=$need
+	if [ -z "$changed" ]; then
+		removals
+		exit 0
+	fi
+fi
+if [ "$free" -lt "$all" ]; then
+	die "$boot is too full: the new boot files need $all KB, and $free KB are free; $state"
+fi
+
+{
+	[ -z "$changed" ] || echo "$changed" | while read -r f; do
+		mkdir -p "$mnt/$(dirname "$f")"
+		cp -S "./$f" "$mnt/$f.new" || exit 1
+	done
+} && {
+	[ -z "$efi" ] || { mkdir -p "$mnt/EFI/BOOT" && cp -S ./pieboot.bin "$mnt/$efi.new"; }
+} || {
+	rm -f "$mnt/EFI/BOOT/BOOTAA64.EFI.new"
+	[ -z "$changed" ] || echo "$changed" | while read -r f; do
+		rm -f "$mnt/$f.new"
+	done
+	die "cannot copy the boot files to $boot; they are unchanged"
+}
+sync
+
+replace() {
+	mv -f "$mnt/$1.new" "$mnt/$1"
+	sync
+	echo "$me: $1"
+}
+[ -z "$efi" ] || replace "$efi"
+[ -z "$changed" ] || {
+	echo "$changed" | sed -n '/^pieboot\.bin$/p'
+	echo "$changed" | sed -e '/^pieboot\.bin$/d' -e '/^xnu\.bundle$/d' -e '/^config\.txt$/d'
+	echo "$changed" | sed -n '/^xnu\.bundle$/p'
+	echo "$changed" | sed -n '/^config\.txt$/p'
+} | while read -r f; do
+	if [ "$f" = xnu.bundle ] && [ -n "$keep_old" ]; then
+		if cp -S "$kernel" "$kernel.old.new"; then
+			sync
+			mv -f "$kernel.old.new" "$kernel.old"
+			sync
+		else
+			rm -f "$kernel.old.new"
+			echo "$me: cannot copy the old kernel; it is not kept" >&2
+		fi
+	fi
+	replace "$f"
+done
+removals

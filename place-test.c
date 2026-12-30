@@ -39,6 +39,14 @@ check(const char *name, struct place_range ram, uint64_t low, uint64_t size,
 	printf("\n");
 }
 
+static void
+check_end(const char *what, struct place_range ram, const struct place_range *nomap, unsigned n, uint64_t want)
+{
+	uint64_t got = place_firmware_end(ram, nomap, n);
+	printf("%s: %s\n", got == want ? "ok" : "FAILED", what);
+	failed |= got != want;
+}
+
 int
 main(void)
 {
@@ -100,6 +108,24 @@ main(void)
 	check("RAM too small", (struct place_range){ 0, 0x2000000 }, pieboot_end, 22 * MB, NULL, 0, NONE);
 	check("at the very end of RAM", (struct place_range){ 0, 0x3000000 }, pieboot_end, 32 * MB, NULL, 0,
 	    0x1000000);
+	/*
+	 * The Snapdragon 865 of the Mangmi Air X Pro: firmware at the start of
+	 * RAM, the splash screen's memory after it, and the Android tree's order.
+	 */
+	struct place_range sm_ram = { 0x80000000, 0xbb800000 };
+	struct place_range sm_nomap[] = {
+		{ 0x80000000, 0x80600000 }, { 0x8bf00000, 0x90500000 }, { 0x80b00000, 0x85e00000 },
+		{ 0x80700000, 0x80860000 },
+	};
+	check_end("SM8250: the kernel's RAM starts above the firmware", sm_ram, sm_nomap, 4, 0x90500000);
+	check_end("no firmware: from the start", sm_ram, NULL, 0, 0x80000000);
+	check_end("a range in the upper half is not at the start", sm_ram,
+	    (struct place_range[]){ { 0xb0000000, 0xb1000000 } }, 1, 0x80000000);
+	check_end("an end that is not on a 16 KB boundary", sm_ram,
+	    (struct place_range[]){ { 0x80000000, 0x80601000 } }, 1, 0x80604000);
+	check_end("never past the end of RAM", sm_ram,
+	    (struct place_range[]){ { 0x80000000, 0xc0000000 } }, 1, 0xbb800000);
+
 	/* A busy range ending past the top of the address space never wraps. */
 	struct place_range top_busy[] = { { 0x10000000, UINT64_MAX } };
 	check("busy to the top", (struct place_range){ 0, UINT64_MAX }, pieboot_end, 22 * MB, top_busy, 1,

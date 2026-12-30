@@ -24,6 +24,13 @@ bool place_lowest(struct place_range ram, uint64_t low, uint64_t align, uint64_t
 /* Remove busy from sorted, disjoint RAM ranges; false if a split would exceed max. */
 bool place_subtract(struct place_range *ram, unsigned *n, unsigned max, struct place_range busy);
 
+/*
+ * Where the firmware's memory at the start of ram ends: the highest end,
+ * rounded up to 16 KB, of the n ranges in nomap that start in ram's first
+ * half; ram.base if there is none.
+ */
+uint64_t place_firmware_end(struct place_range ram, const struct place_range *nomap, unsigned n);
+
 bool place_in_ranges(const struct place_range *ram, unsigned nram, uint64_t low, uint64_t align,
     uint64_t offset, uint64_t size, uint64_t guard, const struct place_range *busy, unsigned nbusy,
     uint64_t *out);

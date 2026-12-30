@@ -9,6 +9,9 @@
 /* Whether the device tree has an RK3566's or RK3568's HDMI controller, VOP2, CRU, PMUCRU, PMU and GRF, all enabled. */
 bool rk_hdmi_board(const struct fdt *fdt);
 
+/* Whether opts, the value of pieboot.hdmi= or NULL, asks for HDMI ahead of a built-in panel: any word, but no off. */
+bool rk_hdmi_asked(const char *opts);
+
 /*
  * With a sink on the HDMI port of an RK3566 or RK3568 board, bring HDMI up
  * at a fixed mode, scanning out a 32 bpp framebuffer that ends at end, and

@@ -1,7 +1,7 @@
 # pieboot
 
-A small EL2 boot shim that lets xnu boot from a Linux-style boot path
-(Raspberry Pi firmware, U-Boot or QEMU `-kernel`). xnu expects a different
+A small boot shim that lets xnu boot from a Linux-style boot path (Raspberry
+Pi firmware, U-Boot or QEMU `-kernel`) or from UEFI. xnu expects a different
 contract:
 
 - entry at EL1 with the MMU off;
@@ -9,7 +9,8 @@ contract:
 - an xnu flattened device tree (ADT).
 
 `pieboot.bin` carries a Linux arm64 `Image` header, so firmware loads it like
-a Linux kernel and passes the FDT in `x0`. The xnu kernel comes from the
+a Linux kernel and passes the FDT in `x0`. The same file has a PE header, so
+UEFI firmware starts it as a program; see [UEFI](#uefi). The xnu kernel comes from the
 initrd, either as a bare Mach-O or as a pieboot bundle.
 
 ## Build
@@ -196,8 +197,12 @@ asks the VideoCore firmware for a 32 bpp framebuffer at the current display
 size, or 1024×768 when none is reported. The kernel gets it in
 `boot_args.Video`.
 
-On RK3566 and RK3568 boards without one, `rkdisplay.c` brings HDMI up
-itself when a display is connected:
+On RK3566 and RK3568 boards without one, pieboot lights a built-in DSI
+panel first, below, also with an HDMI display connected. HDMI then stays
+as it was found, for the system to start. `pieboot.hdmi=on`, or any other
+word but `off`, brings the boot text to HDMI and leaves the panel dark.
+Without a panel, or when the panel does not come up, `rkdisplay.c` brings
+HDMI up itself when a display is connected:
 
 - **Mode:** 640x480 at 60 Hz, sent as DVI. `pieboot.hdmi=` picks another.
 - **Path:** HPLL makes the pixel clock. The VOP2's video port 0 scans out
@@ -220,7 +225,7 @@ itself when a display is connected:
 - **Not done:** EDID, hot plug after boot, audio, and outputs other than
   HDMI.
 
-On those boards, when no HDMI display takes the console, `rkdsi.c` brings
+On those boards, unless `pieboot.hdmi=` asks for HDMI, `rkdsi.c` brings
 up a DSI panel that the device tree puts on video port 1, such as the
 Anbernic RG353V's and the Miyoo Flip's:
 
@@ -278,9 +283,11 @@ Anbernic RG353V's and the Miyoo Flip's:
 - **Scanout:** with a framebuffer, video port 1 must advance before the
   backlight comes on. pieboot samples its line counter for up to three
   frame times.
-- **With HDMI:** HDMI takes the console when a display is connected, and
-  darkens the panel unless `off` is in `pieboot.panel` or no usable panel
-  data is present.
+- **With HDMI:** the panel has the console and HDMI is not touched. HDMI
+  takes the console when `pieboot.hdmi=` asks for it or the panel does not
+  come up, and a display is connected. It darkens the panel unless `off` is
+  in `pieboot.panel` or no usable panel data is present. `dsibars` keeps
+  the panel once its bars show.
 - **Failure:** when bring-up fails after pieboot powered the panel, it
   turns the backlight off and holds the reset. It turns the supply off if
   it turned it on. When pieboot has started a panel's init list and the
@@ -394,8 +401,21 @@ question mark.
 A bundle (magic `PIEBUNDL`) carries one or more kernels, each with the
 board compatibles and CPU features it needs, an optional RAM disk and
 optional boot-args. pieboot runs the first kernel that fits the board,
-unless the boot-arg `pieboot-kernel=NAME` names one. The format is
-documented in `mkbundle.py`.
+unless the boot-arg `pieboot-kernel=NAME` names one. It takes 16 kernels at
+most. The format is documented in `mkbundle.py`.
+
+`-z` makes a version 3 bundle: each kernel compressed with LZ4, to about 43 %
+of its size, and a CRC-32 for every part. pieboot 0.1.7 and later read it.
+
+- Such a bundle has a default kernel only if `--default` names one. Without
+  it, pieboot stops with a message on a machine that no kernel names.
+- pieboot checks its kernel's checksum, also of one that is stored as it is,
+  unpacks a compressed kernel to free RAM and copies the segments to their
+  place. It turns the MMU and the caches on
+  for that, with only this memory mapped. On an EC2 t4g.small it takes 30 ms
+  in all, and 7.4 s with the caches off.
+- `/chosen` gets `pieboot,unpack`: the microseconds for the checksum, for
+  unpacking and for copying, and 1 if the caches were on.
 
 ## Boot-args
 
@@ -403,6 +423,11 @@ pieboot reads these from the FDT's `bootargs` and the bundle's:
 
 - `-v`: text on the screen, pieboot's and the kernel's, instead of the pie.
 - `pieboot-kernel=NAME`: the bundle's kernel to run.
+- `pieboot.caches=0`: unpack a compressed kernel and RAM disk with the caches
+  off. It takes many seconds, in which a watchdog that `pieboot.fallback=1`
+  armed is not renewed. Read from the FDT's `bootargs` only.
+- `pieboot.dtb=NAME`: the file in `\dtbs` to use when UEFI firmware does not
+  say what machine it is. Read from `cmdline.txt` only.
 - `pieboot.addmem=BASE,SIZE`: RAM the firmware does not report.
 - `pieboot.memhole=BASE,SIZE`: a range to take out of RAM.
 - `pieboot.dmapool=SIZE`: the display pool's size, in bytes or with K, M
@@ -413,7 +438,8 @@ pieboot reads these from the FDT's `bootargs` and the bundle's:
 - `pieboot.fallback=1` or `pieboot.fallback=flag`: a fallback boot, below.
   It is read from the FDT's `bootargs` only.
 - `pieboot.hdmi=LIST`: HDMI on RK3566 and RK3568 boards, a comma-separated
-  list of `off`; `640x480`, the default, or `1280x720`; `dvi`, the default,
+  list of `off`; `on`, HDMI ahead of a built-in panel, which every other
+  word asks for too; `640x480`, the default, or `1280x720`; `dvi`, the default,
   or `hdmi`, which adds an AVI InfoFrame; `bars`, the VOP2's colour bars
   instead of a framebuffer, to check the link; `probe`, eight test pictures
   of 4 or 8 s each before the console, which tell a missing signal from a
@@ -442,6 +468,80 @@ pieboot reads these from the FDT's `bootargs` and the bundle's:
   with `fdt rsvmem add`. It must stay clear of BL31 at `0x40000000` to
   `0x40040000` and every enabled `/reserved-memory` range. pieboot checks
   these limits before it writes the console header.
+
+## UEFI
+
+UEFI firmware starts `pieboot.bin` as `EFI/BOOT/BOOTAA64.EFI` on a FAT
+partition. `blueberry-pie-os-update-boot` keeps that copy. These are the
+files that pieboot reads from the partition:
+
+| File | What it is |
+|---|---|
+| `\xnu.bundle` | the kernels |
+| `\xnu.bundle.old` | used when `xnu.bundle` is missing or damaged |
+| `\cmdline.txt` | the boot-args, on one line; may be left out |
+| `\dtbs\*.dtb` | device trees of boards, 64 at most |
+| `\trial\` | a trial start, below |
+
+A message stays up for 15 seconds when pieboot cannot start, and the firmware
+goes on. Secure Boot must be off, as the file is not signed.
+
+### The device tree
+
+pieboot takes the first of these:
+
+1. **The file in `\dtbs` that fits the machine best.** Files for all boards
+   can lie there together. A file fits if its root has a string list
+   `pie,machine-names` with a name of the machine: `VENDOR PRODUCT` as SMBIOS
+   has them, or a root compatible or the model of the firmware's own device
+   tree. A `*` at the end of a name stands for any rest. A file also fits,
+   less well, if its first root compatible is one of the firmware's tree.
+   When two files fit equally well, neither is used, with a message.
+2. **The firmware's own device tree.**
+3. **One made from the ACPI tables,** with the root compatible `pie,sbsa`:
+   CPUs, RAM, GICv3 with ITS, PCI hosts, the serial port, timers, the power
+   button's pins and a TPM 2.0. `pie,firmware-vendor`, `pie,firmware-product`
+   and `pie,firmware-asset` on the root are the names from SMBIOS and the
+   board's asset tag. `/chosen pieboot,start-disk` is the disk that the
+   bundle came from: the PCI segment, `bus << 16 | device << 8 | function`
+   and the NVMe namespace or 0, as three cells. It is there when that disk
+   has a PCI function to itself, which a disk on USB, SATA or SCSI has not.
+   A machine without a GICv3 is not supported. The facts come from MADT, GTDT,
+   FADT, MCFG, IORT and SPCR. The PCI windows stand only in the ACPI bytecode,
+   which pieboot does not run, so it asks the firmware's PCI root bridges, which
+   list the windows in use. On EC2 the console is a PCI serial port,
+   `1d0f:8250`: pieboot finds it on bus 0 and turns its memory decode on, as the
+   address in SPCR can be wrong.
+4. **The file that `pieboot.dtb=NAME` in `cmdline.txt` names.**
+
+A tree that does not say where RAM is gets it from the firmware's memory map:
+the five largest ranges, as the kernel takes no more. The screen that the
+firmware set up becomes a `simple-framebuffer`, unless the tree is made from
+ACPI tables. RAM ranges below the first one of 256 MB or more are left out.
+The random seed comes from the firmware's `EFI_RNG_PROTOCOL`, where it has one.
+
+To add a board, give its device tree the names:
+
+```bash
+fdtput -t s board.dtb / pie,machine-names "Maker Board" "Maker Board Pro*"
+```
+
+pieboot shows the machine's names when it starts.
+
+### A trial start
+
+A file `\trial\armed` asks for one start with `\trial\xnu.bundle`,
+`\trial\cmdline.txt` and `\trial\board.dtb`, each in place of the normal
+one if it is there. pieboot deletes `armed` first, so the next start is a
+normal one. The kernel must suit the root that it starts, extensions
+included. For another kernel, make a root of its own and name that in
+`\trial\cmdline.txt`. UEFI's own watchdog ends when pieboot starts, so a trial
+that hangs needs a reset from outside. When a file in `\trial` is
+damaged, or `armed` cannot be deleted, the normal files start. When pieboot
+cannot start a trial for another reason, such as a bundle without a kernel for
+the machine, it shows a message for 15 seconds and restarts the machine, which
+then starts the normal files. Once UEFI has been left, that needs firmware with
+PSCI; without it, the message stays.
 
 ## Fallback boot
 
@@ -516,7 +616,9 @@ qemu-system-aarch64 -M virt,virtualization=on,gic-version=2 -cpu cortex-a72 -m 2
 
 `gic-version=3` with `-cpu cortex-a55` boots the RK3566's kernel
 (`pieboot-kernel=rk3566`). `-M raspi4b` works too, with `pieboot.addmem`
-for the RAM its FDT leaves out. The boot-args here are only examples.
+for the RAM its FDT leaves out. The boot-args here are only examples. An
+AArch64 UEFI build of the firmware starts `pieboot.bin` with
+`-M virt,gic-version=3,its=on`.
 
 On hardware, pieboot prints on the UART and, with `-v`, on HDMI; the ACT
 LED signals where it got to.

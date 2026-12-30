@@ -4,6 +4,7 @@
 #include "led.h"
 #include "fbcon.h"
 #include "fallback.h"
+#include "psci.h"
 
 #define WATCHDOG_CHUNK  0x10000U
 
@@ -327,6 +328,22 @@ print_fatal(const char *fmt, va_list ap)
 	uart_puts("\n");
 }
 
+/* In the file, not in .bss: the copy of pieboot that efi.c starts has it too. */
+bool trial_start __attribute__((section(".data")));
+
+/* The next start after a trial is a normal one. Comes back if this is no trial, or without PSCI. */
+static void
+restart_trial(void)
+{
+	if (trial_start) {
+		fbcon_text();
+		uart_puts("pieboot: the trial has failed; restarting in 15 seconds\n");
+		for (uint64_t until = read_cntpct() + 15 * read_cntfrq(); read_cntpct() < until;) {
+		}
+		psci_restart();
+	}
+}
+
 /* The error on the screen (the pie turns to text) and the LED blinking. */
 void
 panic(const char *fmt, ...)
@@ -336,6 +353,7 @@ panic(const char *fmt, ...)
 	va_start(ap, fmt);
 	print_fatal(fmt, ap);
 	va_end(ap);
+	restart_trial();
 	fbcon_text();
 	led_blink_forever();
 }
@@ -352,6 +370,7 @@ panic_nokernel(const char *fmt, ...)
 	va_start(ap, fmt);
 	print_fatal(fmt, ap);
 	va_end(ap);
+	restart_trial();
 	if (!fbcon_question(true)) {
 		led_blink_forever();
 	}

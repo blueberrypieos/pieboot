@@ -35,6 +35,9 @@ bool rk_panel_board(const struct fdt *fdt);
 bool rk_panel(struct fdt *fdt, const char *opts, bool verbose, struct place_range ram, const struct place_range *busy, unsigned n,
     uint64_t *base, uint64_t *size);
 
+/* Whether rk_panel() has left the panel with the DSI host's colour bars, for which it returns false. */
+bool rk_panel_bars(void);
+
 /*
  * Darken the panel while another output has the console: backlight off,
  * video port 1 in standby, panel in reset and off. Leave hardware as found

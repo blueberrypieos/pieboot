@@ -1578,6 +1578,14 @@ panel_options(const char *opts, bool *dsibars, bool *pattern)
 	return true;
 }
 
+static bool bars_shown;
+
+bool
+rk_panel_bars(void)
+{
+	return bars_shown;
+}
+
 struct panel_run {
 	const struct panel_entry *entry;
 	uint8_t id[ID_BYTES];
@@ -1881,6 +1889,7 @@ rk_panel(struct fdt *fdt, const char *opts, bool verbose, struct place_range ram
 		fdt_add_prop(h.panel, "pie,id-read", r.id, r.id_len);
 	}
 	if (dsibars) {
+		bars_shown = true;
 		printf("pieboot: panel: the DSI host's colour bars, as pieboot.panel asks; no framebuffer\n");
 		return false;
 	}

@@ -857,6 +857,24 @@ rk_hdmi_board(const struct fdt *fdt)
 }
 
 bool
+rk_hdmi_asked(const char *opts)
+{
+	bool asked = false;
+	for (const char *p = opts; p && *p;) {
+		const char *e = p;
+		while (*e && *e != ',') {
+			e++;
+		}
+		if (word(p, (size_t)(e - p), "off")) {
+			return false;
+		}
+		asked = asked || e > p;
+		p = *e ? e + 1 : e;
+	}
+	return asked;
+}
+
+bool
 rk_hdmi(struct fdt *fdt, const char *opts, bool verbose, uint64_t end, const struct place_range *busy, unsigned n,
     uint64_t *base, uint64_t *size)
 {
@@ -879,6 +897,7 @@ rk_hdmi(struct fdt *fdt, const char *opts, bool verbose, uint64_t end, const str
 		if (word(p, len, "off")) {
 			printf("pieboot: HDMI: off, as pieboot.hdmi asks\n");
 			return false;
+		} else if (word(p, len, "on")) {
 		} else if (word(p, len, "dvi")) {
 			hdmi = false;
 		} else if (word(p, len, "hdmi")) {
@@ -897,7 +916,7 @@ rk_hdmi(struct fdt *fdt, const char *opts, bool verbose, uint64_t end, const str
 			}
 		}
 		if (!known) {
-			printf("pieboot: HDMI: pieboot.hdmi takes off, 640x480, 1280x720, dvi, hdmi, bars or probe, not %.*s\n",
+			printf("pieboot: HDMI: pieboot.hdmi takes off, on, 640x480, 1280x720, dvi, hdmi, bars or probe, not %.*s\n",
 			    (int)len, p);
 		}
 		p = *e ? e + 1 : e;

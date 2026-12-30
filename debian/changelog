@@ -1,3 +1,35 @@
+pieboot (0.1.7) blueberry-pie-os; urgency=medium
+
+  * pieboot.bin starts as a UEFI program too, from EFI/BOOT/BOOTAA64.EFI.
+    It takes the device tree in dtbs/ that fits the machine, or the
+    firmware's own, or makes one from the ACPI tables.
+  * Started by UEFI, it takes xnu.bundle.old when xnu.bundle is missing or
+    damaged. trial/armed asks for one start with the files in trial/. When
+    these cannot start, the machine restarts with the normal files.
+  * Started by UEFI, it tells the kernel which disk it was started from.
+  * It starts boards with the Snapdragon 865.
+  * Bundles may have compressed kernels with checksums, and 16 kernels.
+    mkbundle.py -z makes such a bundle.
+  * pieboot stops with a message when a compressed bundle has no kernel for
+    the machine.
+  * blueberry-pie-os-update-boot moved here from rpi-firmware. It keeps
+    EFI/BOOT/BOOTAA64.EFI up to date, and changes nothing when the new
+    files do not fit. An interrupted update leaves files that start.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 05:56:47 +0000
+
+pieboot (0.1.6) blueberry-pie-os; urgency=medium
+
+  * pieboot passes the board's serial number from the device tree to the
+    kernel.
+  * On RK3566 and RK3568 boards with a built-in panel, the panel shows the
+    boot text also when an HDMI display is connected. HDMI takes over when
+    the panel does not come up.
+  * pieboot.hdmi= takes the new word on, HDMI ahead of the panel. Every
+    other word but off asks for that too.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 24 Dec 2026 20:44:00 +0000
+
 pieboot (0.1.5) blueberry-pie-os; urgency=medium
 
   * pieboot sets aside a 24 MiB display pool on RK3566 boards, and a
