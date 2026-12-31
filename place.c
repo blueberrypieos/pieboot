@@ -147,6 +147,7 @@ const struct display_pool_default display_pool_defaults[] = {
 	{ "allwinner,sun50i-h700", MIB(24), GIB(2) },
 	{ "allwinner,sun50i-h616", MIB(24), GIB(2) },
 	{ "allwinner,sun50i-h618", MIB(24), GIB(2) },
+	{ "mediatek,mt8189", MIB(64), GIB(4) },
 };
 
 const unsigned display_pool_ndefaults = sizeof(display_pool_defaults) / sizeof(display_pool_defaults[0]);

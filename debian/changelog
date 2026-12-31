@@ -1,3 +1,17 @@
+pieboot (0.1.8) blueberry-pie-os; urgency=medium
+
+  * Start the MT8189 Chromebook with its coreboot framebuffer and memory
+    reservations. Restore the display and backlight. Set aside a 64 MB
+    display pool below 4 GB.
+  * On the MT8189 take an unaligned initrd and four-cell GICv3 interrupts.
+    Run the watchdog for 31 seconds. Leave it on for the kernel when
+    pieboot.watchdog=1 is set.
+  * Use the Chromebook's reserved RAM console. On the Lenovo Chrome
+    14M8911 any user can read up to 64 KB from the previous start in
+    pieboot,last-log.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 01:53:57 +0000
+
 pieboot (0.1.7) blueberry-pie-os; urgency=medium
 
   * pieboot.bin starts as a UEFI program too, from EFI/BOOT/BOOTAA64.EFI.

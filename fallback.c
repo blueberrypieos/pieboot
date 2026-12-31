@@ -17,6 +17,7 @@
 
 #include "fallback.h"
 #include "mbox.h"
+#include "mtkwdt.h"
 
 #define PM_RSTC                 0x1c
 #define PM_WDOG                 0x24
@@ -183,12 +184,18 @@ enum {
 	SUN_RELOAD = (0xa57U << 1) | 1U, SUN_16S = 11U << 4,
 };
 
-static uint64_t sun_base;
+static uint64_t sun_base, mtk_base;
+
+void
+fallback_set_mtk(uint64_t base)
+{
+	mtk_base = base;
+}
 
 bool
-fallback_h700_armed(void)
+fallback_renew_in_bulk(void)
 {
-	return sun_base != 0;
+	return sun_base || mtk_base;
 }
 
 static bool
@@ -249,6 +256,9 @@ fallback_renew(void)
 	}
 	if (sun_base) {
 		pm_write(sun_base + SUN_CTRL, SUN_RELOAD);
+	}
+	if (mtk_base) {
+		mtkwdt_renew(mtk_base);
 	}
 }
 

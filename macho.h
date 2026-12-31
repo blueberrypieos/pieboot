@@ -33,7 +33,7 @@ const char *macho_check(const struct payload *pl, void *head);
  * Copy segments to phys_base + (vmaddr - virt_base), zero-filling. plain:
  * touch nothing else, as with_caches() asks (cache.h).
  */
-void macho_load(const struct kernel_image *k, uint64_t virt_base, uint64_t phys_base, bool plain);
+void macho_load(const struct kernel_image *k, const uint8_t *file, uint64_t virt_base, uint64_t phys_base, bool plain);
 
 /*
  * Check a kernel in a bundle, unpack it if it is compressed, and copy its
@@ -45,6 +45,7 @@ struct macho_job {
 	uint8_t *room;                  /* for the Mach-O file, if it is compressed */
 	uint64_t virt_base, phys_base;
 	bool cached;
+	void (*renew)(void);            /* with the caches off: see lz4.h */
 	const char *why;                /* NULL, or what is wrong with the kernel, and nothing copied */
 	uint64_t ticks[3];              /* for checking, unpacking and copying */
 };

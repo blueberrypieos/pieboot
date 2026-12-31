@@ -25,6 +25,9 @@
 #include "boot_args.h"
 #include "bundle.h"
 #include "cache.h"
+#include "coreboot.h"
+#include "mtkovl.h"
+#include "mtkwdt.h"
 #include "fdt.h"
 #include "macho.h"
 #include "uart.h"
@@ -113,10 +116,12 @@ struct machine {
 	struct fdt_node *uart;
 	struct fdt_node *gic;           /* GICv2 or GICv3 distributor, if any */
 	uint64_t ramcons[2];            /* pieboot.ramcons= base and size, if any */
+	struct ramcons_log last_log;
 	bool shim_psci;                 /* PSCI served by pieboot at EL2 (psci.c) */
 	uint64_t io_base, io_end;
 	uint32_t next_phandle;
 	uint32_t uart_phandle;
+	bool mt8189;
 	bool uart_kernel;               /* the kernel's console driver takes this UART */
 	uint64_t panic_pa, panic_size;  /* the panic region (/pram), if any */
 	uint64_t pool_pa, pool_size;    /* the display pool (carve_display_pool), if any */
@@ -201,8 +206,14 @@ show_previous_panic(const struct machine *m, bool pause)
 	 */
 	if (pause) {
 		printf("pieboot: booting again in %u seconds\n", PANIC_PAUSE_SECONDS);
+		if (m->mt8189) {
+			fallback_renew();
+		}
 		uint64_t until = read_cntpct() + read_cntfrq() * PANIC_PAUSE_SECONDS;
 		while (read_cntpct() < until) {
+		}
+		if (m->mt8189) {
+			fallback_renew();
 		}
 	}
 	if (pie) {
@@ -324,6 +335,184 @@ sm8250_framebuffer(const struct fdt *fdt, const char *args, size_t args_size, st
 		return true;
 	}
 	return false;
+}
+
+static bool
+enabled(const struct fdt_node *n)
+{
+	const char *status = fdt_prop_str(n, "status");
+	return n && (!status || !strcmp(status, "okay") || !strcmp(status, "ok"));
+}
+
+static bool
+overlaps(uint64_t base, uint64_t size, uint64_t b, uint64_t s)
+{
+	return s && size && base <= b + (s - 1) && b <= base + (size - 1);
+}
+
+static uint64_t
+range_left(uint64_t base, uint64_t size, uint64_t addr)
+{
+	return base <= UINT64_MAX - size && addr >= base && addr - base < size ? size - (addr - base) : 0;
+}
+
+static uint64_t
+ram_left(const struct fdt *fdt, uint64_t addr)
+{
+	uint64_t end = addr, more;
+	do {
+		more = 0;
+		for (struct fdt_node *n = fdt->root->child; n; n = n->sibling) {
+			const char *type = fdt_prop_str(n, "device_type");
+			if (!type || strcmp(type, "memory") || !enabled(n)) {
+				continue;
+			}
+			for (unsigned i = 0; i < fdt_reg_count(n); i++) {
+				uint64_t base, size;
+				if (fdt_reg(n, i, &base, &size)) {
+					more = MAX(more, range_left(base, size, end));
+				}
+			}
+		}
+		end += more;
+	} while (more);
+	return end - addr;
+}
+
+static uint64_t
+firmware_left(const struct fdt *fdt, uint64_t addr, const struct fdt_node *skip)
+{
+	uint64_t left = ram_left(fdt, addr), base, size;
+	for (unsigned i = 0; i < fdt->nreserves; i++) {
+		left = MAX(left, range_left(fdt->reserves[i].addr, fdt->reserves[i].size, addr));
+	}
+	struct fdt_node *parent = fdt_path(fdt, "/reserved-memory");
+	for (struct fdt_node *n = parent ? parent->child : NULL; n; n = n->sibling) {
+		for (unsigned i = 0; n != skip && enabled(n) && i < fdt_reg_count(n); i++) {
+			if (fdt_reg(n, i, &base, &size)) {
+				left = MAX(left, range_left(base, size, addr));
+			}
+		}
+	}
+	return left;
+}
+
+static struct fdt_node *
+coreboot_node(const struct fdt *fdt)
+{
+	struct fdt_node *n = fdt_path(fdt, "/firmware/coreboot");
+	return enabled(n) && fdt_is_compatible(n, "coreboot") ? n : NULL;
+}
+
+static struct fdt_node *
+ramoops_node(const struct fdt *fdt)
+{
+	struct fdt_node *n = fdt_find_compatible(fdt_path(fdt, "/reserved-memory"), "ramoops");
+	return n ? n : fdt_find_compatible(fdt->root, "ramoops");
+}
+
+static bool
+on_ramoops(const struct fdt *fdt, uint64_t base, uint64_t size)
+{
+	struct fdt_node *n = ramoops_node(fdt);
+	uint64_t b, s;
+	for (unsigned i = 0; enabled(n) && i < fdt_reg_count(n); i++) {
+		if (fdt_reg(n, i, &b, &s) && b <= UINT64_MAX - s && overlaps(base, size, b, s)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+mtk_regs(const struct fdt *fdt, const char *compatible, uint64_t bytes, uint64_t *base)
+{
+	struct fdt_node *n = fdt_find_compatible(fdt->root, compatible);
+	uint64_t size;
+	return enabled(n) && fdt_reg(n, 0, base, &size) && size >= bytes && *base && !(*base & 3) &&
+	    *base <= UINT64_MAX - size;
+}
+
+static bool
+coreboot_framebuffer(const struct machine *m, struct Boot_Video *video)
+{
+	const struct fdt *fdt = &m->fdt;
+	uint64_t ovl = 0;
+	struct cb_framebuffer fb;
+	uint64_t base = 0, size = 0, forward;
+	const char *why, *doubt;
+	struct fdt_node *n = coreboot_node(fdt);
+	if (!n) {
+		return false;
+	}
+	if (!fdt_reg(n, 0, &base, &size) || !base || !size || size > firmware_left(fdt, base, NULL)) {
+		printf("pieboot: coreboot table 0x%lx, %lu bytes, refused: not in memory of the device tree\n", base, size);
+		return false;
+	}
+	bool found = cb_find_framebuffer((const uint8_t *)(uintptr_t)base, size, &fb, &forward, &why, &doubt);
+	if (doubt) {
+		printf("pieboot: %s; trying it\n", doubt);
+	}
+	if (!found && forward) {
+		size = MIN(firmware_left(fdt, forward, NULL), SZ_2M);
+		if (size) {
+			found = cb_find_framebuffer((const uint8_t *)(uintptr_t)forward, size, &fb, &forward, &why, &doubt);
+			if (doubt) {
+				printf("pieboot: %s; trying it\n", doubt);
+			}
+		}
+	}
+	if (!found) {
+		printf("pieboot: %s\n", why ? why : "bad coreboot table forward");
+		return false;
+	}
+	if (!fb.base) {
+		const char *compat = "mediatek,mt8189-disp-ovl";
+		if (!mtk_regs(fdt, compat, 0x1010, &ovl) &&
+		    !(fdt_is_compatible(fdt->root, "lenovo,quigon") &&
+		    mtk_regs(fdt, compat, 0x1000, &ovl) && ovl == 0x14002000)) {
+			printf("pieboot: no usable MT8189 overlay unit\n");
+			return false;
+		}
+		printf("pieboot: reading the MT8189 overlay at 0x%lx\n", ovl);
+		fb.base = mtkovl_address(ovl, fb.width, fb.height, fb.stride);
+		if (!fb.base) {
+			printf("pieboot: no overlay layer matches the framebuffer\n");
+			return false;
+		}
+	}
+	size = (uint64_t)fb.stride * fb.height;
+	if (size > ram_left(fdt, fb.base) ||
+	    overlaps(fb.base, size, (uintptr_t)__image_start, __image_end - __image_start) ||
+	    overlaps(fb.base, size, fdt->pa, fdt->size) ||
+	    (m->initrd_end > m->initrd_start &&
+	    overlaps(fb.base, size, m->initrd_start, m->initrd_end - m->initrd_start)) ||
+	    overlaps(fb.base, size, m->ramcons[0], m->ramcons[1]) || on_ramoops(fdt, fb.base, size)) {
+		printf("pieboot: unsafe framebuffer address 0x%lx\n", fb.base);
+		return false;
+	}
+	if (ovl) {
+		mtkovl_resume(ovl);
+	}
+	if (fb.swapped) {
+		printf("pieboot: red and blue are swapped\n");
+	}
+	video->v_baseAddr = fb.base;
+	video->v_rowBytes = fb.stride;
+	video->v_width = fb.width;
+	video->v_height = fb.height;
+	video->v_depth = fb.bpp;
+	return true;
+}
+
+static void
+obiwan_backlight(const struct fdt *fdt)
+{
+	uint64_t base;
+	if (fdt_is_compatible(fdt->root, "google,obiwan") &&
+	    mtk_regs(fdt, "mediatek,mt8189-pinctrl", 0x108, &base)) {
+		mtk_gpio_high(base, 1u << 13 | 1u << 29);
+	}
 }
 
 #define MAX_TOKENS      48      /* of a line in the table: a name, features and compatibles */
@@ -568,7 +757,8 @@ find_console(struct machine *m)
 			const char *alias = fdt_prop_str(fdt_path(&m->fdt, "/aliases"), buf);
 			n = alias ? fdt_path(&m->fdt, alias) : NULL;
 		}
-		if (n && (fdt_is_compatible(n, "arm,pl011") || is_8250(n))) {
+		if (n && (fdt_is_compatible(n, "arm,pl011") || is_8250(n) ||
+		    (m->mt8189 && fdt_is_compatible(n, "mediatek,mt6577-uart")))) {
 			return n;
 		}
 	}
@@ -646,22 +836,25 @@ is_gic(const struct fdt_node *n)
  * extended SPIs and PPIs, types 2 and 3, have none the kernel takes.
  */
 static bool
-gic_intid(const uint8_t *spec, uint32_t *intid)
+gic_intid(const uint8_t *spec, uint32_t cells, uint32_t *intid)
 {
 	uint32_t type = be32(spec), num = be32(spec + 4);
-	if (type > 1) {
+	if (type > 1 || (cells == 4 && type == 1 && num > 15)) {
 		return false;
 	}
 	*intid = type == 1 ? num + 16 : num + 32;
 	return true;
 }
 
-/* A GIC whose specifiers have three cells, the only kind converted. */
-static bool
-is_gic3cells(const struct fdt_node *n)
+static uint32_t
+gic_cells(const struct machine *m, const struct fdt_node *n)
 {
 	uint32_t cells = 3;
-	return is_gic(n) && (!fdt_prop_u32(n, "#interrupt-cells", &cells) || cells == 3);
+	if (!is_gic(n)) {
+		return 0;
+	}
+	fdt_prop_u32(n, "#interrupt-cells", &cells);
+	return cells == 3 || (m->mt8189 && cells == 4 && fdt_is_compatible(n, "arm,gic-v3")) ? cells : 0;
 }
 
 /*
@@ -671,12 +864,12 @@ is_gic3cells(const struct fdt_node *n)
  * GIC node gets #interrupt-cells 1.
  */
 static const void *
-gic_specs_to_intids(const struct fdt_prop *p, uint32_t *out_len)
+gic_specs_to_intids(const struct fdt_prop *p, uint32_t cells, uint32_t *out_len)
 {
-	uint32_t n = p->len / 12;
+	uint32_t n = p->len / (4 * cells);
 	uint32_t *out = balloc(n ? n * 4 : 4);
 	for (uint32_t i = 0; i < n; i++) {
-		if (!gic_intid(p->val + 12 * i, &out[i])) {
+		if (!gic_intid(p->val + 4 * cells * i, cells, &out[i])) {
 			return NULL;
 		}
 	}
@@ -739,10 +932,15 @@ convert_device(struct machine *m, const struct fdt_node *n, struct adt_node *par
 		    !strcmp(p->name, "#address-cells") || !strcmp(p->name, "#size-cells")) {
 			continue;
 		}
-		if (!strcmp(p->name, "interrupts") && p->len % 12 == 0 &&
-		    is_gic3cells(fdt_find_phandle(m->fdt.root, irq_parent(n)))) {
+		uint32_t cells = strcmp(p->name, "interrupts") ? 0 :
+		    gic_cells(m, fdt_find_phandle(m->fdt.root, irq_parent(n)));
+		if (cells == 4 && p->len % 16) {
+			printf("pieboot: %s: incomplete GIC interrupt left out\n", name);
+			continue;
+		}
+		if (cells && p->len % (4 * cells) == 0) {
 			uint32_t len;
-			const void *intids = gic_specs_to_intids(p, &len);
+			const void *intids = gic_specs_to_intids(p, cells, &len);
 			if (intids) {
 				adt_set(a, "interrupts", intids, len);
 			} else {
@@ -750,7 +948,7 @@ convert_device(struct machine *m, const struct fdt_node *n, struct adt_node *par
 			}
 			continue;
 		}
-		if (!strcmp(p->name, "#interrupt-cells") && is_gic3cells(n)) {
+		if (!strcmp(p->name, "#interrupt-cells") && gic_cells(m, n)) {
 			adt_set_u32(a, "#interrupt-cells", 1);
 			continue;
 		}
@@ -913,8 +1111,12 @@ build_cpus(struct machine *m, struct adt_node *root)
 	if (!pmu) {
 		pmu = fdt_find_compatible(m->fdt.root, "arm,cortex-a72-pmu");
 	}
-	if (pmu && is_gic3cells(fdt_find_phandle(m->fdt.root, irq_parent(pmu)))) {
+	uint32_t pmu_cells = pmu ? gic_cells(m, fdt_find_phandle(m->fdt.root, irq_parent(pmu))) : 0;
+	if (pmu_cells) {
 		pmu_irqs = fdt_prop(pmu, "interrupts");
+		if (pmu_cells == 4 && pmu_irqs && pmu_irqs->len % 16) {
+			pmu_irqs = NULL;
+		}
 	}
 	for (struct fdt_node *c = fcpus ? fcpus->child : NULL; c; c = c->sibling) {
 		const char *type = fdt_prop_str(c, "device_type");
@@ -944,9 +1146,9 @@ build_cpus(struct machine *m, struct adt_node *root)
 		adt_set_u32(a, "AAPL,phandle", node_phandle(m, c));
 		if (m->gic) {
 			uint32_t intid = 16 + 7;        /* PMU PPI by convention */
-			if (pmu_irqs && pmu_irqs->len >= 12) {
-				uint32_t n = pmu_irqs->len / 12;
-				gic_intid(pmu_irqs->val + 12 * (n > index ? index : 0), &intid);
+			if (pmu_irqs && pmu_irqs->len >= 4 * pmu_cells) {
+				uint32_t n = pmu_irqs->len / (4 * pmu_cells);
+				gic_intid(pmu_irqs->val + 4 * pmu_cells * (n > index ? index : 0), pmu_cells, &intid);
 			}
 			adt_set_u32(a, "interrupt-parent", node_phandle(m, m->gic));
 			adt_set_u32(a, "interrupts", intid);
@@ -1052,6 +1254,9 @@ build_adt(struct machine *m, uint64_t ramdisk_pa, uint64_t ramdisk_size)
 	adt_set_u64(chosen, "pieboot,secondary-entry", (uint64_t)(uintptr_t)pieboot_secondary_entry);
 	if (m->ramcons[1]) {
 		adt_set(chosen, "pieboot,ramcons", m->ramcons, sizeof(m->ramcons));
+		if (m->last_log.len) {
+			adt_set(chosen, "pieboot,last-log", m->last_log.data, m->last_log.len);
+		}
 	}
 	static const char *const kernel_props[] = { "pieboot,display", "pieboot,display-mode", "pieboot,start-disk" };
 	for (unsigned i = 0; i < sizeof(kernel_props) / sizeof(kernel_props[0]); i++) {
@@ -1208,15 +1413,43 @@ scan_addmem(struct machine *m, const char *args, size_t len)
 }
 
 static bool
-overlaps(uint64_t base, uint64_t size, uint64_t b, uint64_t s)
-{
-	return s && size && base <= b + (s - 1) && b <= base + (size - 1);
-}
-
-static bool
 dynamic_reservation(const struct fdt_node *n)
 {
 	return !fdt_prop(n, "reg") && (fdt_prop(n, "size") || fdt_prop(n, "alloc-ranges"));
+}
+
+static bool
+ramoops_value(const struct fdt_node *n, const char *name, uint32_t *value)
+{
+	const struct fdt_prop *p = fdt_prop(n, name);
+	return !p || (p->len == 4 && fdt_prop_u32(n, name, value));
+}
+
+static bool
+ramoops_region(const struct fdt *fdt, uint64_t *base, uint64_t *size)
+{
+	struct fdt_node *n = ramoops_node(fdt), *parent = n ? n->parent : NULL;
+	struct ramoops_sizes r = { 0 };
+	uint32_t ecc = 0, ac = 2, sc = 1;
+	uint64_t offset;
+	const struct fdt_prop *reg = fdt_prop(n, "reg"), *status = fdt_prop(n, "status");
+	const uint64_t max_line = 4ULL << 15;
+	if (!enabled(n) || !parent ||
+	    (status && (!fdt_prop_str(n, "status") || status->len != strlen((const char *)status->val) + 1)) ||
+	    !ramoops_value(parent, "#address-cells", &ac) || !ac || ac > 2 ||
+	    !ramoops_value(parent, "#size-cells", &sc) || !sc || sc > 2 ||
+	    !reg || reg->len != 4 * (ac + sc) || !fdt_reg(n, 0, base, &r.size) ||
+	    !*base || (*base & 3) || r.size > firmware_left(fdt, *base, NULL) ||
+	    *base + r.size > UINT64_MAX - (max_line - 1)) {
+		return false;
+	}
+	if (!ramoops_value(n, "record-size", &r.record) || !ramoops_value(n, "console-size", &r.console) ||
+	    !ramoops_value(n, "ftrace-size", &r.ftrace) || !ramoops_value(n, "pmsg-size", &r.pmsg) ||
+	    !ramoops_value(n, "ecc-size", &ecc) || ecc || !ramoops_console(&r, &offset, size)) {
+		return false;
+	}
+	*base += offset;
+	return true;
 }
 
 /*
@@ -1225,7 +1458,8 @@ dynamic_reservation(const struct fdt_node *n)
  * The bundle's own pieboot.addmem is checked once it is known.
  */
 static bool
-ramcons_clear(const struct fdt *fdt, const void *blob, const char *args, size_t len, uint64_t base, uint64_t size)
+ramcons_clear(const struct fdt *fdt, const void *blob, const char *args, size_t len, uint64_t base, uint64_t size,
+    bool ramoops)
 {
 	if (h700(fdt)) {
 		if (!size || base > UINT64_MAX - size || (base & 3) || base < 0x40040000 ||
@@ -1271,7 +1505,7 @@ ramcons_clear(const struct fdt *fdt, const void *blob, const char *args, size_t 
 				}
 			}
 		}
-	} else if (!outside_ram(fdt, base, size)) {
+	} else if (!ramoops && !outside_ram(fdt, base, size)) {
 		return false;
 	}
 	if (overlaps(base, size, (uint64_t)(uintptr_t)__image_start, (uint64_t)(__image_end - __image_start)) ||
@@ -1555,7 +1789,7 @@ place_kernel(struct machine *m, const struct Boot_Video *video, uint64_t virt_ba
 {
 	bool sun = h700(&m->fdt);
 	/* RAM in several ranges, each clear of firmware: any will do. */
-	bool wide = sun || sm8250(&m->fdt);
+	bool wide = sun || m->mt8189 || sm8250(&m->fdt);
 	struct place_range ram = { m->ram[0].base, m->ram[0].end };
 	struct place_range fdt = { m->fdt.pa, m->fdt.pa + m->fdt.size };
 	struct place_range initrd = { m->initrd_start, m->initrd_end };
@@ -1565,7 +1799,7 @@ place_kernel(struct machine *m, const struct Boot_Video *video, uint64_t virt_ba
 
 	printf("pieboot: pieboot 0x%lx-0x%lx, FDT 0x%lx-0x%lx, initrd 0x%lx-0x%lx\n",
 	    (uint64_t)(uintptr_t)__image_start, low, fdt.base, fdt.end, initrd.base, initrd.end);
-	low = MAX(low, wide ? ram.base + KERNEL_L2_BLOCK : KERNEL_L2_BLOCK);
+	low = MAX(low, wide && !m->mt8189 ? ram.base + KERNEL_L2_BLOCK : KERNEL_L2_BLOCK);
 	for (unsigned i = 0; i < m->fdt.nreserves; i++) {
 		uint64_t base = m->fdt.reserves[i].addr, end = base + m->fdt.reserves[i].size;
 		printf("pieboot: /memreserve/ 0x%lx-0x%lx\n", base, end);
@@ -1589,6 +1823,10 @@ place_kernel(struct machine *m, const struct Boot_Video *video, uint64_t virt_ba
 	uint64_t phys_base, offset = virt_base & (KERNEL_L2_BLOCK - 1);
 	uint64_t guard = wide ? m->ram_size / 32 : 0;
 	unsigned nram = wide ? m->nram : 1;
+	if (m->mt8189 && place_in_ranges(m->ram, 1, low, KERNEL_L2_BLOCK, offset, size, 0, busy, nbusy, &phys_base)) {
+		guard = 0;
+		nram = 1;
+	}
 	if (!place_in_ranges(m->ram, nram, low, KERNEL_L2_BLOCK, offset, size, guard, busy, nbusy, &phys_base)) {
 		if (sun) {
 			panic("H700: no RAM range fits the kernel and bootstrap guard");
@@ -1800,6 +2038,63 @@ sm8250_memory(struct machine *m)
 }
 
 static void
+coreboot_memory(struct machine *m, const struct Boot_Video *video)
+{
+	unsigned max = reserved_ranges(&m->fdt, NULL) + m->fdt.nreserves + 1;
+	struct place_range *busy = balloc(sizeof(*busy) * max);
+	unsigned count = reserved_ranges(&m->fdt, busy);
+	for (unsigned i = 0; i < m->fdt.nreserves; i++) {
+		uint64_t base = m->fdt.reserves[i].addr, size = m->fdt.reserves[i].size;
+		if (size > UINT64_MAX - base) {
+			panic("MT8189: bad memory reservation");
+		}
+		if (size && !reserves_loaded(m, base, base + size)) {
+			busy[count++] = (struct place_range){ base, base + size };
+		}
+	}
+	if (video) {
+		uint64_t base = video->v_baseAddr;
+		uint64_t size = ALIGN_UP(video->v_rowBytes * video->v_height, SZ_16K);
+		if (size > UINT64_MAX - base) {
+			panic("MT8189: bad framebuffer range");
+		}
+		busy[count++] = (struct place_range){ base, base + size };
+	}
+
+	unsigned n = 0, capacity = m->nram + count;
+	struct place_range *ram = balloc(sizeof(*ram) * capacity);
+	for (unsigned i = 0; i < m->nram; i++) {
+		uint64_t base = ALIGN_UP(m->ram[i].base, SZ_16K), end = ALIGN_DOWN(m->ram[i].end, SZ_16K);
+		if (base >= m->ram[i].base && base < end) {
+			ram[n++] = (struct place_range){ base, end };
+		}
+	}
+	for (unsigned i = 0; i < count; i++) {
+		busy[i].base = ALIGN_DOWN(busy[i].base, SZ_16K);
+		busy[i].end = ALIGN_UP(busy[i].end, SZ_16K);
+		if (!busy[i].end || !place_subtract(ram, &n, capacity, busy[i])) {
+			panic("MT8189: bad reserved memory range");
+		}
+	}
+	if (!n) {
+		panic("MT8189: reservations leave no RAM");
+	}
+	while (n > KERNEL_DRAM_HOLES_MAX) {
+		unsigned small = 0;
+		for (unsigned i = 1; i < n; i++) {
+			if (ram[i].end - ram[i].base < ram[small].end - ram[small].base) {
+				small = i;
+			}
+		}
+		printf("pieboot: RAM 0x%lx-0x%lx left unused\n", ram[small].base, ram[small].end);
+		n--;
+		memmove(ram + small, ram + small + 1, sizeof(*ram) * (n - small));
+	}
+	memcpy(m->ram, ram, sizeof(*ram) * n);
+	m->nram = n;
+}
+
+static void
 h700_check_holes(const struct machine *m, const struct Boot_Video *video)
 {
 	if (!h700(&m->fdt)) {
@@ -1949,7 +2244,8 @@ rk_display(struct machine *m, const char *fdt_args, size_t fdt_args_size, bool v
  */
 static void
 load_checked(const struct machine *m, const struct blob *b, struct kernel_image *k, const struct Boot_Video *video,
-    uint64_t virt_base, uint64_t phys_base, uint64_t top, bool caches, struct adt_node *chosen)
+    uint64_t virt_base, uint64_t phys_base, uint64_t top, bool caches, void (*renew)(void),
+    struct adt_node *chosen)
 {
 	unsigned nbusy = 0, nrsv = reserved_ranges(&m->fdt, NULL);
 	struct place_range *busy = balloc(sizeof(*busy) * (6 + m->fdt.nreserves + nrsv));
@@ -1981,6 +2277,7 @@ load_checked(const struct machine *m, const struct blob *b, struct kernel_image 
 	};
 	if (!caches || !with_caches(macho_job, &job, used, b->lz4 ? 3 : 2)) {
 		job.cached = false;
+		job.renew = renew;
 		dcache_clean_invalidate(room, room + size);
 		macho_job(&job);
 	}
@@ -2008,6 +2305,7 @@ struct ramdisk_job {
 	const struct blob *blob;
 	uint8_t *to;
 	bool cached, good;
+	void (*renew)(void);
 };
 
 /* Checks a RAM disk, and unpacks it if it is compressed. As macho_job(): no output. */
@@ -2015,12 +2313,13 @@ static void
 ramdisk_job(void *arg)
 {
 	struct ramdisk_job *j = arg;
-	j->good = blob_good(j->blob) && (!j->blob->lz4 || blob_unpack(j->blob, j->to, j->blob->size, j->cached));
+	j->good = blob_good(j->blob, j->renew) &&
+	    (!j->blob->lz4 || blob_unpack(j->blob, j->to, j->blob->size, j->cached, j->renew));
 }
 
 /* The bundle's RAM disk to pa, with zeroes after it up to len. */
 static void
-load_ramdisk(const struct blob *b, uint64_t pa, uint64_t len, bool caches)
+load_ramdisk(const struct blob *b, uint64_t pa, uint64_t len, bool caches, void (*renew)(void))
 {
 	struct ramdisk_job job = { .blob = b, .to = (uint8_t *)(uintptr_t)pa, .cached = true };
 	const struct place_range used[] = {
@@ -2032,6 +2331,7 @@ load_ramdisk(const struct blob *b, uint64_t pa, uint64_t len, bool caches)
 		job.good = true;
 	} else if (!caches || !with_caches(ramdisk_job, &job, used, b->lz4 ? 2 : 1)) {
 		job.cached = false;
+		job.renew = renew;
 		ramdisk_job(&job);
 	}
 	fallback_renew();
@@ -2058,6 +2358,18 @@ drop_display_props(struct fdt_node *chosen)
 	}
 }
 
+static const char *
+inspect_kernel(const struct machine *m, const struct blob *b, struct kernel_image *k)
+{
+	if (m->mt8189 && !b->lz4 && ((uintptr_t)b->data & 7)) {
+		size_t have = MIN(b->size, MACHO_HEAD);
+		void *head = balloc(have);
+		memcpy(head, b->data, have);
+		return macho_inspect(head, b->size, have, k);
+	}
+	return macho_inspect_part(b, b->lz4 ? balloc(MACHO_HEAD) : NULL, k);
+}
+
 void pieboot_main(void *fdt_blob);
 
 void
@@ -2067,6 +2379,7 @@ pieboot_main(void *fdt_blob)
 	uint64_t pa, size;
 
 	fdt_parse(&m.fdt, fdt_blob);
+	m.mt8189 = fdt_is_compatible(m.fdt.root, "mediatek,mt8189");
 	/* A fallback boot is set up before anything else; see fallback.c. */
 	struct fdt_node *chosen = fdt_path(&m.fdt, "/chosen");
 	const char *fdt_bootargs = fdt_prop_str(chosen, "bootargs");
@@ -2086,16 +2399,40 @@ pieboot_main(void *fdt_blob)
 	pieboot_gic_v3 = m.gic != NULL && fdt_is_compatible(m.gic, "arm,gic-v3");
 	char ramcons_arg[48];
 	bool ramcons_bad = false;
+	struct ramcons_log *last_log = m.mt8189 && fdt_is_compatible(m.fdt.root, "lenovo,quigon") &&
+	    coreboot_node(&m.fdt) ? &m.last_log : NULL;
 	if (bootarg(fdt_bootargs, fdt_bootargs_size, "pieboot.ramcons=", ramcons_arg, sizeof(ramcons_arg))) {
 		const char *p = ramcons_arg;
 		if (!(parse_u64(&p, &m.ramcons[0]) && *p++ == ',' && parse_u64(&p, &m.ramcons[1]) &&
-		    ramcons_clear(&m.fdt, fdt_blob, fdt_bootargs, fdt_bootargs_size, m.ramcons[0], m.ramcons[1]) &&
-		    ramcons_init(m.ramcons[0], m.ramcons[1]))) {
+		    ramcons_clear(&m.fdt, fdt_blob, fdt_bootargs, fdt_bootargs_size, m.ramcons[0], m.ramcons[1], false) &&
+		    ramcons_init(m.ramcons[0], m.ramcons[1], last_log))) {
 			m.ramcons[1] = 0;
 			ramcons_bad = true;
 		}
+	} else if (m.mt8189 && coreboot_node(&m.fdt)) {
+		if (!ramoops_region(&m.fdt, &m.ramcons[0], &m.ramcons[1]) ||
+		    !ramcons_clear(&m.fdt, fdt_blob, fdt_bootargs, fdt_bootargs_size, m.ramcons[0], m.ramcons[1], true) ||
+		    !ramcons_init(m.ramcons[0], m.ramcons[1], last_log)) {
+			m.ramcons[1] = 0;
+		}
 	}
-	if (m.uart && is_8250(m.uart) && fdt_reg(m.uart, 0, &pa, &size)) {
+	uint64_t watchdog = 0;
+	bool watchdog_bad = false;
+	if (m.mt8189 && mtk_regs(&m.fdt, "mediatek,mt8189-wdt", 12, &pa)) {
+		watchdog_bad = !mtkwdt_start(pa);
+		if (!watchdog_bad || !mtkwdt_stop(pa)) {
+			watchdog = pa;
+			fallback_set_mtk(watchdog);
+			if (watchdog_bad) {
+				mtkwdt_renew(watchdog);
+			}
+		}
+	}
+	if (m.mt8189 && fdt_is_compatible(m.uart, "mediatek,mt6577-uart")) {
+		if (enabled(m.uart) && fdt_reg(m.uart, 0, &pa, &size) && pa && !(pa & 3) && size >= 24) {
+			uart_set_8250(pa, 2, 4);
+		}
+	} else if (m.uart && is_8250(m.uart) && fdt_reg(m.uart, 0, &pa, &size)) {
 		uint32_t shift = 0, width = 1;
 		fdt_prop_u32(m.uart, "reg-shift", &shift);
 		fdt_prop_u32(m.uart, "reg-io-width", &width);
@@ -2131,12 +2468,16 @@ pieboot_main(void *fdt_blob)
 	drop_display_props(chosen);
 	rk_display(&m, fdt_bootargs, fdt_bootargs_size, verbose, &rk_fb, &rk_fb_size);
 	bool have_video = dt_framebuffer(&m.fdt, &video) ||
+	    (m.mt8189 && coreboot_framebuffer(&m, &video)) ||
 	    sm8250_framebuffer(&m.fdt, fdt_bootargs, fdt_bootargs_size, &video) || (mbox_init(&m.fdt) && mbox_framebuffer(&video));
 	if (have_video) {
 		fbcon_init(video.v_baseAddr, (uint32_t)video.v_width, (uint32_t)video.v_height,
 		    (uint32_t)video.v_rowBytes, (uint32_t)(video.v_depth & 0xff), verbose && !rk_fb_size);
 		if (verbose && rk_fb_size) {
 			fbcon_text();
+		}
+		if (m.mt8189) {
+			obiwan_backlight(&m.fdt);
 		}
 	}
 	const char *model = fdt_prop_str(m.fdt.root, "model");
@@ -2145,6 +2486,19 @@ pieboot_main(void *fdt_blob)
 	if (have_video) {
 		printf("pieboot: framebuffer 0x%lx, %lux%lu, %lu bytes/row, %lu bpp\n", video.v_baseAddr,
 		    video.v_width, video.v_height, video.v_rowBytes, video.v_depth & 0xff);
+	}
+	if (m.mt8189) {
+		const char *state = watchdog ? "on, 31 s" : "unavailable";
+		if (watchdog_bad) {
+			state = watchdog ? "unexpected mode, still on" : "unexpected mode, stopped";
+		}
+		printf("pieboot: MT8189 watchdog %s, RAM console %lu bytes\n", state, m.ramcons[1]);
+		if (watchdog && !mtkwdt_external(watchdog)) {
+			printf("pieboot: MT8189 watchdog: the external reset bit does not read back\n");
+		}
+		if (firmware_left(&m.fdt, m.ramcons[0], ramoops_node(&m.fdt)) < m.ramcons[1]) {
+			printf("pieboot: RAM console 0x%lx is in no other memory of the device tree\n", m.ramcons[0]);
+		}
 	}
 	fallback_report(fallback);
 	if (h700(&m.fdt)) {
@@ -2194,10 +2548,13 @@ pieboot_main(void *fdt_blob)
 	scan_memhole(&m, pl.bootargs, pl.bootargs_size);
 	h700_memory(&m);
 	sm8250_memory(&m);
+	if (m.mt8189) {
+		coreboot_memory(&m, have_video ? &video : NULL);
+	}
 	/* RAM that pieboot.addmem added: the RAM console must stay clear of it too. */
 	for (unsigned i = 0; m.ramcons[1] && i < m.nram; i++) {
 		if (overlaps(m.ramcons[0], m.ramcons[1], m.ram[i].base, m.ram[i].end - m.ram[i].base)) {
-			ramcons_init(0, 0);
+			ramcons_init(0, 0, NULL);
 			m.ramcons[1] = 0;
 			printf("pieboot: pieboot.ramcons overlaps RAM; no RAM console\n");
 		}
@@ -2213,7 +2570,7 @@ pieboot_main(void *fdt_blob)
 		last->end = m.panic_pa;
 		show_previous_panic(&m, fallback != FALLBACK_ARMED && fallback != FALLBACK_H700_WDT_ARMED);
 	}
-	if (fallback == FALLBACK_H700_WDT_ARMED) {
+	if (fallback == FALLBACK_H700_WDT_ARMED || watchdog) {
 		fallback_renew();
 	}
 	if (rk_fb_size) {
@@ -2232,7 +2589,7 @@ pieboot_main(void *fdt_blob)
 	}
 
 	struct kernel_image k;
-	const char *why = macho_inspect_part(&pl.kernel, pl.kernel.lz4 ? balloc(MACHO_HEAD) : NULL, &k);
+	const char *why = inspect_kernel(&m, &pl.kernel, &k);
 	if (why) {
 		panic_nokernel("%s", why);
 	}
@@ -2266,7 +2623,7 @@ pieboot_main(void *fdt_blob)
 	 * the device tree, the RAM disk and boot_args.
 	 */
 	mbox_init(&m.fdt);
-	if (fallback == FALLBACK_H700_WDT_ARMED) {
+	if (fallback == FALLBACK_H700_WDT_ARMED || watchdog) {
 		fallback_renew();
 	}
 	struct boot_tree tree = build_adt(&m, 0, pl.ramdisk.size);
@@ -2294,11 +2651,12 @@ pieboot_main(void *fdt_blob)
 	char caches_arg[4];
 	bool caches = !(bootarg(fdt_bootargs, fdt_bootargs_size, "pieboot.caches=", caches_arg, sizeof(caches_arg)) &&
 	    caches_arg[0] == '0');
+	void (*renew)(void) = watchdog ? fallback_renew : NULL;
 	if (pl.kernel.lz4 || pl.kernel.has_crc) {
 		load_checked(&m, &pl.kernel, &k, have_video ? &video : NULL, virt_base, phys_base, top,
-		    caches, tree.chosen);
+		    caches, renew, tree.chosen);
 	} else {
-		macho_load(&k, virt_base, phys_base, false);
+		macho_load(&k, pl.kernel.data, virt_base, phys_base, false);
 	}
 	macho_print(&k, virt_base, phys_base);
 
@@ -2319,7 +2677,10 @@ pieboot_main(void *fdt_blob)
 
 	adt_serialize(tree.root, (uint8_t *)(uintptr_t)dt_pa);
 	if (pl.ramdisk.size) {
-		load_ramdisk(&pl.ramdisk, ramdisk_pa, ramdisk_len, caches);
+		load_ramdisk(&pl.ramdisk, ramdisk_pa, ramdisk_len, caches, renew);
+		if (watchdog) {
+			fallback_renew();
+		}
 	}
 
 	struct boot_args *ba = (struct boot_args *)(uintptr_t)ba_pa;
@@ -2368,6 +2729,18 @@ pieboot_main(void *fdt_blob)
 	printf("pieboot: device tree 0x%lx (%lu bytes), boot_args 0x%lx, top 0x%lx\n",
 	    dt_pa, dt_size, ba_pa, top);
 	printf("pieboot: boot-args \"%s\"\n", ba->CommandLine);
+	if (watchdog) {
+		char value[4];
+		if (bootarg(ba->CommandLine, strlen(ba->CommandLine) + 1, "pieboot.watchdog=", value, sizeof(value)) &&
+		    !strcmp(value, "1")) {
+			mtkwdt_renew(watchdog);
+		} else if (!mtkwdt_stop(watchdog)) {
+			printf("pieboot: watchdog still on, 31 s\n");
+			mtkwdt_renew(watchdog);
+		} else {
+			fallback_set_mtk(0);
+		}
+	}
 	printf("pieboot: entering kernel at 0x%lx\n\n", entry_pa);
 	led_set(false);
 	/* What pieboot wrote with the caches off, as the kernel will read it with them on. */

@@ -81,9 +81,30 @@ uart8250_write(uint32_t reg, uint8_t v)
 	}
 }
 
-bool
-ramcons_init(uint64_t base, uint64_t size)
+static void
+ramcons_save(struct ramcons_log *last)
 {
+	volatile uint32_t *hdr = (volatile uint32_t *)ramcons_base;
+	uint32_t start = hdr[1], size = hdr[2];
+	if (hdr[0] != RAMCONS_SIG || !size || size > ramcons_cap || start >= ramcons_cap ||
+	    (size < ramcons_cap && start != size)) {
+		return;
+	}
+	last->len = MIN(size, 65536u);
+	last->data = balloc(last->len);
+	uint32_t from = (start + ramcons_cap - last->len) % ramcons_cap;
+	for (uint32_t i = 0; i < last->len; i++) {
+		last->data[i] = ramcons_base[RAMCONS_HDR + from];
+		from = from + 1 == ramcons_cap ? 0 : from + 1;
+	}
+}
+
+bool
+ramcons_init(uint64_t base, uint64_t size, struct ramcons_log *last)
+{
+	if (last) {
+		*last = (struct ramcons_log){ 0 };
+	}
 	if (size <= RAMCONS_HDR || size > 0x10000000) {
 		ramcons_base = 0;
 		return false;
@@ -91,6 +112,9 @@ ramcons_init(uint64_t base, uint64_t size)
 	dcache_clean_invalidate(base, base + size);
 	ramcons_base = (volatile uint8_t *)(uintptr_t)base;
 	ramcons_cap = (uint32_t)(size - RAMCONS_HDR);
+	if (last) {
+		ramcons_save(last);
+	}
 	volatile uint32_t *hdr = (volatile uint32_t *)ramcons_base;
 	hdr[0] = RAMCONS_SIG;
 	hdr[1] = 0;

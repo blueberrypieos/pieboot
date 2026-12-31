@@ -143,7 +143,7 @@ bundle_open(const void *data, size_t size, struct payload *out)
 			return why;
 		}
 		/* Read as text later, so checked here: it is short. */
-		if (b.has_crc && (named(e.e.name, "kernels") || named(e.e.name, "bootargs")) && !blob_good(&b)) {
+		if (b.has_crc && (named(e.e.name, "kernels") || named(e.e.name, "bootargs")) && !blob_good(&b, NULL)) {
 			return "its table or boot-args have a wrong checksum";
 		}
 	}
@@ -151,29 +151,35 @@ bundle_open(const void *data, size_t size, struct payload *out)
 }
 
 bool
-blob_good(const struct blob *b)
+blob_good(const struct blob *b, void (*renew)(void))
 {
-	return !b->has_crc || crc32(0, b->data, b->stored) == b->crc;
+	uint32_t crc = 0;
+	size_t at = 0;
+	for (; b->has_crc && renew && b->stored - at > LZ4_RENEW; at += LZ4_RENEW) {
+		crc = crc32(crc, b->data + at, LZ4_RENEW);
+		renew();
+	}
+	return !b->has_crc || crc32(crc, b->data + at, b->stored - at) == b->crc;
 }
 
 const char *
 bundle_check(const struct payload *pl)
 {
 	for (unsigned i = 0; i < pl->nkernels; i++) {
-		if (!blob_good(&pl->kernels[i].image)) {
+		if (!blob_good(&pl->kernels[i].image, NULL)) {
 			return "a kernel in it has a wrong checksum";
 		}
 	}
-	return blob_good(&pl->kernel) && blob_good(&pl->ramdisk) ? NULL : "a part of it has a wrong checksum";
+	return blob_good(&pl->kernel, NULL) && blob_good(&pl->ramdisk, NULL) ? NULL : "a part of it has a wrong checksum";
 }
 
 bool
-blob_unpack(const struct blob *b, void *dst, size_t room, bool words)
+blob_unpack(const struct blob *b, void *dst, size_t room, bool words, void (*renew)(void))
 {
 	room = MIN(room, b->size);
 	if (!b->lz4) {
 		memcpy(dst, b->data, room);
 		return true;
 	}
-	return !room || lz4_unpack(b->data, b->stored, dst, room, words) == (int64_t)room;
+	return !room || lz4_unpack(b->data, b->stored, dst, room, words, renew) == (int64_t)room;
 }

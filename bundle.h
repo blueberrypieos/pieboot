@@ -44,10 +44,10 @@ const char *bundle_open(const void *p, size_t size, struct payload *out);
 /* Checks the checksums of every part of an open bundle: NULL, or what is damaged. Reads it all. */
 const char *bundle_check(const struct payload *pl);
 
-/* Unpacks a part into the room bytes at dst, or only its start; false if it is damaged. words: see lz4.h. */
-bool blob_unpack(const struct blob *b, void *dst, size_t room, bool words);
+/* Unpacks a part into the room bytes at dst, or only its start; false if it is damaged. words and renew: see lz4.h. */
+bool blob_unpack(const struct blob *b, void *dst, size_t room, bool words, void (*renew)(void));
 
-/* Whether the stored bytes are what the bundle says. */
-bool blob_good(const struct blob *b);
+/* Whether the stored bytes are what the bundle says. renew: see lz4.h. */
+bool blob_good(const struct blob *b, void (*renew)(void));
 
 #endif

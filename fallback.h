@@ -40,5 +40,6 @@ void fallback_report(enum fallback f);
 /* Give an armed watchdog its full count again, as the kernel is entered. */
 void fallback_renew(void);
 
-bool fallback_h700_armed(void);
+void fallback_set_mtk(uint64_t base);
+bool fallback_renew_in_bulk(void);
 #endif

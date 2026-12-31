@@ -15,6 +15,8 @@ Files-Included:
  bundle.h
  cache.c
  cache.h
+ coreboot.c
+ coreboot.h
  crc32.c
  crc32.h
  devpath.c
@@ -47,6 +49,10 @@ Files-Included:
  mbox.c
  mbox.h
  mkpie.py
+ mtkovl.c
+ mtkovl.h
+ mtkwdt.c
+ mtkwdt.h
  pie.c
  pie.png
  place.c

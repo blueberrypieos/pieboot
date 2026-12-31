@@ -66,6 +66,17 @@ copy(uint8_t *d, const uint8_t *s, size_t n, int slack)
 	}
 }
 
+/* copy(), with renew called after every LZ4_RENEW bytes. */
+static inline void
+copy_renew(uint8_t *d, const uint8_t *s, size_t n, int slack, void (*renew)(void))
+{
+	for (; renew && n > LZ4_RENEW; d += LZ4_RENEW, s += LZ4_RENEW, n -= LZ4_RENEW) {
+		copy(d, s, LZ4_RENEW, slack);
+		renew();
+	}
+	copy(d, s, n, slack);
+}
+
 /* A count that goes on after its four bits; false past the end. */
 static inline int
 more(const uint8_t *src, size_t n, size_t *at, size_t *count)
@@ -82,9 +93,9 @@ more(const uint8_t *src, size_t n, size_t *at, size_t *count)
 }
 
 int64_t
-lz4_unpack(const uint8_t *src, size_t n, uint8_t *dst, size_t room, int words)
+lz4_unpack(const uint8_t *src, size_t n, uint8_t *dst, size_t room, int words, void (*renew)(void))
 {
-	size_t in = 0, out = 0;
+	size_t in = 0, out = 0, last = 0;
 
 	if (!n) {
 		return -1;
@@ -92,6 +103,10 @@ lz4_unpack(const uint8_t *src, size_t n, uint8_t *dst, size_t room, int words)
 	for (;;) {
 		if (in >= n) {
 			return -1;
+		}
+		if (renew && out - last >= LZ4_RENEW) {
+			renew();
+			last = out;
 		}
 		uint8_t token = src[in++];
 		size_t count = token >> 4;
@@ -102,11 +117,11 @@ lz4_unpack(const uint8_t *src, size_t n, uint8_t *dst, size_t room, int words)
 			return -1;
 		}
 		if (count >= room - out) {
-			copy(dst + out, src + in, room - out, 0);
+			copy_renew(dst + out, src + in, room - out, 0, renew);
 			/* Full: either the block ends here too, or its start was asked for. */
 			return (int64_t)room;
 		}
-		copy(dst + out, src + in, count, words && n - in - count >= 8 && room - out - count >= 8);
+		copy_renew(dst + out, src + in, count, words && n - in - count >= 8 && room - out - count >= 8, renew);
 		in += count;
 		out += count;
 		if (in == n) {
@@ -129,7 +144,7 @@ lz4_unpack(const uint8_t *src, size_t n, uint8_t *dst, size_t room, int words)
 		if (full) {
 			count = room - out;
 		}
-		copy(dst + out, dst + out - back, count, words && room - out - count >= 8);
+		copy_renew(dst + out, dst + out - back, count, words && room - out - count >= 8, renew);
 		out += count;
 		if (full) {
 			return (int64_t)out;

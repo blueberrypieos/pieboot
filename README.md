@@ -104,6 +104,8 @@ Other details of the converted tree:
   IOKit's interrupt controllers take the first specifier cell as the vector
   number, as in xnu's usual device trees. A device with one of a GICv3's
   extended interrupts gets no interrupts.
+  On the MT8189 pieboot also takes four-cell GICv3 specifiers. It skips
+  the last cell, the PPI partition, including for the PMU.
 - **CPU nodes** carry an interrupt, since `AppleARMSMP` requires one on
   every CPU nub: the PMU's, from an `arm,armv8-pmuv3` or
   `arm,cortex-a72-pmu` node, else PPI 7, interrupt ID 23.
@@ -112,8 +114,8 @@ Other details of the converted tree:
   - the NVRAM geometry (`nvram-bank-size`/`-count`/`current-bank`; NVRAM
     starts empty and lives in RAM);
   - `kernel-ctrr-to-be-enabled` = 0, since there is no CTRR;
-  - `pieboot,ramcons`, with `pieboot.ramcons`: the RAM console's
-    `{u64 base, u64 size}`, for the kernel's console to write too.
+  - `pieboot,ramcons` gives the kernel the RAM console's
+    `{u64 base, u64 size}` when one is in use.
   - `pieboot,image`, `pieboot,fdt`, `pieboot,initrd` and, when the FDT has
     any, `pieboot,memreserve`: where pieboot itself, the firmware's FDT and
     initrd and its `/memreserve/` entries were, as `{u64 base, u64 size}`
@@ -121,8 +123,8 @@ Other details of the converted tree:
 - **`/options`** is added, empty; IOKit publishes NVRAM there.
 - **Display pool:** RAM set aside for the buffers a display scans out,
   which the IOSurface kext (1.3 and later) hands out. By default it is
-  96 MB on the BCM2711, 64 MB on the BCM2712, and 24 MB on RK3566, H700,
-  H616 and H618 boards. Other boards get none. `pieboot.dmapool=SIZE` sets the
+  96 MB on the BCM2711, 64 MB on the BCM2712 and MT8189, and 24 MB on
+  RK3566, H700, H616 and H618 boards. Other boards get none. `pieboot.dmapool=SIZE` sets the
   size. Without it, wired pages scattered through the low GB leave xnu's
   contiguous allocator no 4K buffer's run there minutes after a boot, and
   soon no 1080p one. On the other boards scan-out allocations fail the same
@@ -145,7 +147,7 @@ Other details of the converted tree:
   the memory it manages (so the pool cannot be a DRAM hole above the
   kernel). The pool must lie within the display's reach. That is the
   first 1 GB on the BCM2711, 2 GB on H700, H616 and H618 boards, and
-  4 GB on the BCM2712 and RK3566.
+  4 GB on the BCM2712, RK3566 and MT8189.
 - **`pieboot,dma-ranges`**, on a device whose bus reaches RAM at other
   addresses than the CPU's: the FDT `dma-ranges` of every bus level above
   it, composed, as `{u64 CPU address, u64 bus address, u64 size}` triples.
@@ -425,15 +427,16 @@ pieboot reads these from the FDT's `bootargs` and the bundle's:
 - `pieboot-kernel=NAME`: the bundle's kernel to run.
 - `pieboot.caches=0`: unpack a compressed kernel and RAM disk with the caches
   off. It takes many seconds, in which a watchdog that `pieboot.fallback=1`
-  armed is not renewed. Read from the FDT's `bootargs` only.
+  armed is not renewed. The MT8189's watchdog is. Read from the FDT's
+  `bootargs` only.
 - `pieboot.dtb=NAME`: the file in `\dtbs` to use when UEFI firmware does not
   say what machine it is. Read from `cmdline.txt` only.
 - `pieboot.addmem=BASE,SIZE`: RAM the firmware does not report.
 - `pieboot.memhole=BASE,SIZE`: a range to take out of RAM.
 - `pieboot.dmapool=SIZE`: the display pool's size, in bytes or with K, M
   or G, as in `64M`. Use 0 for none. The default is 96 MB on the BCM2711,
-  64 MB on the BCM2712, 24 MB on RK3566, H700, H616 and H618 boards, and
-  none elsewhere. If the value is invalid or overflows, pieboot logs a
+  64 MB on the BCM2712 and MT8189, 24 MB on RK3566, H700, H616 and H618
+  boards, and none elsewhere. If the value is invalid or overflows, pieboot logs a
   warning and uses the board default.
 - `pieboot.fallback=1` or `pieboot.fallback=flag`: a fallback boot, below.
   It is read from the FDT's `bootargs` only.
@@ -468,6 +471,52 @@ pieboot reads these from the FDT's `bootargs` and the bundle's:
   with `fdt rsvmem add`. It must stay clear of BL31 at `0x40000000` to
   `0x40040000` and every enabled `/reserved-memory` range. pieboot checks
   these limits before it writes the console header.
+- `pieboot.watchdog=1` keeps the MT8189 watchdog running as the kernel
+  starts. Otherwise pieboot stops it before entering the kernel.
+
+## MT8189 Chromebook
+
+pieboot 0.1.8 starts the Lenovo Chrome 14M8911 in developer mode.
+Use `pie-cros-sign` from mt8189-firmware to pack pieboot, the MT8189
+kernel and the device tree into a signed kernel partition. The two slots
+are `KERN-A` and `KERN-B`. Include `kern_guid=%U` in the boot arguments
+for `pie-cros-slot` to identify the running slot.
+
+The firmware passes the device tree and an initrd that can start between
+eight-byte boundaries. pieboot reads the bundle in place. For an unaligned
+uncompressed kernel it copies the header and load commands to aligned RAM.
+
+Without a `simple-framebuffer`, pieboot uses the 32-bit framebuffer in
+the table at `/firmware/coreboot`. If the address is zero it looks for
+an enabled overlay layer with the same width, height and stride.
+It restarts the two overlays if the firmware stopped them. It drives
+pins 13 and 29 high on `google,obiwan` boards for the backlight.
+The kernel gets the framebuffer in `boot_args.Video`.
+The table must lie in `/memory`, in a `/memreserve/` entry or in a fixed
+`/reserved-memory` range. The framebuffer must lie in `/memory`, clear of
+the boot files and the `ramoops` region. pieboot logs a table or a
+framebuffer that it refuses. A wrong checksum or entry count of the table
+is only logged.
+
+pieboot excludes fixed, enabled `/reserved-memory` ranges and
+`/memreserve/` entries outside the boot files. It reserves the framebuffer
+for the full mapping the kernel makes in 16 KB pages. It keeps the four
+largest remaining RAM ranges when there are more.
+
+Without `pieboot.ramcons`, pieboot uses the console in the firmware's
+reserved `ramoops` region if it has no error correction. The kernel keeps
+writing there without a serial port. Only on `lenovo,quigon` with an
+MT8189 and a coreboot table, `/chosen` can also have `pieboot,last-log`.
+It holds up to the last 64 KB left in the RAM console across a reset.
+Any user can read it with `ioreg -p IODeviceTree -n chosen`.
+
+pieboot sets the watchdog to 31 seconds. With `pieboot.watchdog=1` it
+renews the count before the handoff. The kernel sets its own 15 second
+timeout unless `pie_watchdog=0` turns the watchdog off.
+
+pieboot places the kernel in the first RAM range when it fits there. If
+not, it tries the other ranges, with a thirty-second of the RAM span free
+above it.
 
 ## UEFI
 

@@ -100,7 +100,7 @@ macho_inspect_part(const struct blob *b, void *head, struct kernel_image *k)
 	if (!b->lz4) {
 		return macho_inspect(b->data, b->size, b->size, k);
 	}
-	if (!blob_unpack(b, head, MACHO_HEAD, false)) {
+	if (!blob_unpack(b, head, MACHO_HEAD, false, NULL)) {
 		return "the kernel cannot be unpacked";
 	}
 	return macho_inspect(head, b->size, MIN(b->size, MACHO_HEAD), k);
@@ -145,7 +145,7 @@ fill(uint8_t *dst, const uint8_t *src, uint64_t n, uint64_t size)
 }
 
 void
-macho_load(const struct kernel_image *k, uint64_t virt_base, uint64_t phys_base, bool plain)
+macho_load(const struct kernel_image *k, const uint8_t *file, uint64_t virt_base, uint64_t phys_base, bool plain)
 {
 	FOREACH_LC(k, lc) {
 		const struct segment_command_64 *seg = (const void *)lc;
@@ -155,9 +155,9 @@ macho_load(const struct kernel_image *k, uint64_t virt_base, uint64_t phys_base,
 		uint8_t *dst = (uint8_t *)(uintptr_t)(phys_base + (seg->vmaddr - virt_base));
 		uint64_t n = MIN(seg->filesize, seg->vmsize);
 		if (plain) {
-			fill(dst, k->data + seg->fileoff, n, seg->vmsize);
+			fill(dst, file + seg->fileoff, n, seg->vmsize);
 		} else {
-			memcpy(dst, k->data + seg->fileoff, n);
+			memcpy(dst, file + seg->fileoff, n);
 			memset(dst + n, 0, seg->vmsize - n);
 		}
 	}
@@ -169,20 +169,20 @@ macho_job(void *arg)
 	struct macho_job *j = arg;
 	j->why = NULL;
 	uint64_t t0 = read_cntpct();
-	if (!blob_good(j->blob)) {
+	if (!blob_good(j->blob, j->renew)) {
 		j->why = "has a wrong checksum";
 		return;
 	}
 	uint64_t t1 = read_cntpct();
 	if (j->blob->lz4) {
-		if (!blob_unpack(j->blob, j->room, j->blob->size, j->cached)) {
+		if (!blob_unpack(j->blob, j->room, j->blob->size, j->cached, j->renew)) {
 			j->why = "cannot be unpacked";
 			return;
 		}
 		j->k->data = j->room;
 	}
 	uint64_t t2 = read_cntpct();
-	macho_load(j->k, j->virt_base, j->phys_base, j->cached);
+	macho_load(j->k, j->blob->lz4 ? j->room : j->blob->data, j->virt_base, j->phys_base, j->cached);
 	j->ticks[0] = t1 - t0;
 	j->ticks[1] = t2 - t1;
 	j->ticks[2] = read_cntpct() - t2;

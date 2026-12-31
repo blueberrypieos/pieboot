@@ -13,7 +13,7 @@ memcpy(void *dst, const void *src, size_t n)
 {
 	uint8_t *d = dst;
 	const uint8_t *s = src;
-	bool renew = fallback_h700_armed();
+	bool renew = fallback_renew_in_bulk();
 
 	if ((((uintptr_t)d | (uintptr_t)s | n) & 7) == 0) {
 		uint64_t *d8 = dst;
@@ -44,7 +44,7 @@ memmove(void *dst, const void *src, size_t n)
 	if (d < s || d >= s + n) {
 		return memcpy(dst, src, n);
 	}
-	bool renew = fallback_h700_armed();
+	bool renew = fallback_renew_in_bulk();
 	while (n--) {
 		if (renew && n % WATCHDOG_CHUNK == 0) {
 			fallback_renew();
@@ -58,7 +58,7 @@ void *
 memset(void *dst, int c, size_t n)
 {
 	uint8_t *d = dst;
-	bool renew = fallback_h700_armed();
+	bool renew = fallback_renew_in_bulk();
 
 	if (c == 0 && (((uintptr_t)d | n) & 7) == 0) {
 		uint64_t *d8 = dst;
@@ -396,7 +396,7 @@ dcache_clean_invalidate(uint64_t start, uint64_t end)
 	uint64_t ctr;
 	__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
 	uint64_t line = 4ULL << ((ctr >> 16) & 0xf);    /* DminLine, in words */
-	bool renew = fallback_h700_armed();
+	bool renew = fallback_renew_in_bulk();
 	__asm__ volatile ("dsb sy" ::: "memory");
 	for (uint64_t a = start & ~(line - 1); a < end; a += line) {
 		if (renew && a % WATCHDOG_CHUNK == 0) {
