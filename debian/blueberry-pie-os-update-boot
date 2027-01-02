@@ -21,8 +21,9 @@
 # The files the board boots from stay. On any board they are pieboot.bin,
 # xnu.bundle and config.txt. A Raspberry Pi also boots from bootcode.bin,
 # start*.elf, fixup*.dat and the top-level device trees. Another board
-# also boots from boot.scr and the device trees one directory down,
-# outside overlays. A file that cannot be removed stays listed.
+# also keeps boot.scr, boot.scr.rg40xxh, boot.scr.miyoo355 and the device
+# trees one directory down, outside overlays. A file that cannot be
+# removed stays listed.
 #
 # EFI/BOOT/BOOTAA64.EFI, which UEFI firmware starts, is a copy of
 # pieboot.bin. update-boot makes and replaces it, and never lists or removes
@@ -149,7 +150,7 @@ boots() {
 		return 1
 	fi
 	case $l in
-	boot.scr) return 0 ;;
+	boot.scr|boot.scr.rg40xxh|boot.scr.miyoo355) return 0 ;;
 	overlays/*|*/*/*) return 1 ;;
 	*/*.dtb) return 0 ;;
 	esac

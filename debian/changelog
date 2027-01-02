@@ -1,3 +1,10 @@
+pieboot (0.1.9) blueberry-pie-os; urgency=medium
+
+  * On boards other than a Raspberry Pi, blueberry-pie-os-update-boot
+    keeps boot.scr.rg40xxh and boot.scr.miyoo355 just as it keeps boot.scr.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 02 Jan 2027 00:13:00 +0000
+
 pieboot (0.1.8) blueberry-pie-os; urgency=medium
 
   * Start the MT8189 Chromebook with its coreboot framebuffer and memory
